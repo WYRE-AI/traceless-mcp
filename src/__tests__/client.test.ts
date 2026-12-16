@@ -1,0 +1,75 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  buildUrl,
+  encodePathSegment,
+  mfaPoll,
+  passwordGenerate,
+  runWithCredentials,
+  tracelessRequest,
+} from '../client.js';
+import { __setSignRequestForTests, SigningNotConfiguredError } from '../signing.js';
+import { ArgumentError } from '../types.js';
+import { FAKE_API_BASE, FAKE_CREDS, FAKE_ORG_UUID, jsonResponse, mockUpstream } from './helpers.js';
+
+afterEach(() => {
+  __setSignRequestForTests(null);
+  vi.unstubAllGlobals();
+});
+
+describe('buildUrl / path encoding', () => {
+  it('keeps requests on the configured origin and /api/v1 paths', () => {
+    const url = buildUrl(FAKE_API_BASE, `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1`);
+    expect(url.origin).toBe(FAKE_API_BASE);
+    expect(url.pathname).toBe(`/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1`);
+    expect(() => buildUrl(FAKE_API_BASE, '/v1/mfa/x')).toThrow(ArgumentError);
+    expect(() => encodePathSegment('../etc/passwd', 'transaction_id')).toThrow(ArgumentError);
+  });
+});
+
+describe('tracelessRequest signing gate', () => {
+  it('fails closed with SigningNotConfiguredError before fetch when signing is unimplemented', async () => {
+    const { fetchMock } = mockUpstream();
+    await expect(
+      runWithCredentials(FAKE_CREDS, () =>
+        tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1` }),
+      ),
+    ).rejects.toBeInstanceOf(SigningNotConfiguredError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('tracelessRequest with mocked signing', () => {
+  it('GETs MFA poll and POSTs password generate against mocked upstream', async () => {
+    __setSignRequestForTests(() => ({ 'X-Test-Signature': 'test' }));
+    const { calls } = mockUpstream([
+      (call) => {
+        if (call.method === 'GET' && call.url.pathname.endsWith('/poll/tx-abc')) {
+          return jsonResponse({ success: true, mfa_status: 'PENDING' });
+        }
+        if (call.method === 'POST' && call.url.pathname.endsWith(`/password/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({
+            success: true,
+            password: 'generated-password-not-for-logs',
+            password_type: 'traceless_simple',
+          });
+        }
+        return undefined;
+      },
+    ]);
+
+    const poll = await runWithCredentials(FAKE_CREDS, () => mfaPoll(FAKE_ORG_UUID, 'tx-abc'));
+    expect(poll).toEqual({ success: true, mfa_status: 'PENDING' });
+
+    const pw = await runWithCredentials(FAKE_CREDS, () =>
+      passwordGenerate(FAKE_ORG_UUID, { password_type: 'traceless_simple' }),
+    );
+    expect(pw).toMatchObject({ success: true, password_type: 'traceless_simple' });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].method).toBe('GET');
+    expect(calls[0].redirect).toBe('manual');
+    expect(calls[0].headers['x-test-signature']).toBe('test');
+    expect(calls[1].method).toBe('POST');
+    expect(JSON.parse(String(calls[1].body))).toEqual({ password_type: 'traceless_simple' });
+  });
+});

@@ -1,0 +1,45 @@
+{
+  "classifier": "jev",
+  "provider": "TypeSafe",
+  "status": "pending-jev",
+  "reason": "Jev (TypeSafe) was not reachable in this build environment: no Jev API key or MCP connector was available, and unauthenticated probes to TypeSafe/Jev endpoints failed. Tools must not default to admin while unclassified.",
+  "classifiedAt": null,
+  "designNote": "WYREAI-1798 design proposed admin for send/complete/trace/password and read for poll. Those proposals are recorded under designProposedTier only; runtime tiers below intentionally omit admin until Jev classifies.",
+  "tools": [
+    {
+      "name": "traceless_mfa_poll",
+      "tier": "pending-jev",
+      "runtimeTier": "read",
+      "designProposedTier": "read",
+      "upstream": "GET /api/v1/mfa/{org_uuid}/poll/{transaction_id}"
+    },
+    {
+      "name": "traceless_mfa_send",
+      "tier": "pending-jev",
+      "runtimeTier": "write",
+      "designProposedTier": "admin",
+      "upstream": "POST /api/v1/mfa/{org_uuid}"
+    },
+    {
+      "name": "traceless_mfa_complete",
+      "tier": "pending-jev",
+      "runtimeTier": "write",
+      "designProposedTier": "admin",
+      "upstream": "POST /api/v1/mfa/{org_uuid}/complete/{transaction_id}"
+    },
+    {
+      "name": "traceless_trace_start",
+      "tier": "pending-jev",
+      "runtimeTier": "write",
+      "designProposedTier": "admin",
+      "upstream": "POST /api/v1/trace/{org_uuid}"
+    },
+    {
+      "name": "traceless_password_generate",
+      "tier": "pending-jev",
+      "runtimeTier": "write",
+      "designProposedTier": "admin",
+      "upstream": "POST /api/v1/password/{org_uuid}"
+    }
+  ]
+}

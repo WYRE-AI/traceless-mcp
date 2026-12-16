@@ -1,0 +1,244 @@
+import {
+  mfaComplete,
+  mfaPoll,
+  mfaSend,
+  passwordGenerate,
+  traceStart,
+} from '../client.js';
+import { ArgumentError } from '../types.js';
+import type { ToolArgs, ToolDef } from './types.js';
+
+const MFA_TYPES = ['email', 'sms', 'ticket', 'duo_push', 'ms_push', 'okta_push'] as const;
+const PASSWORD_TYPES = ['traceless_simple', 'traceless_strong', 'sha256'] as const;
+const PSA_PLATFORMS = ['cw', 'sn', 'at', 'halo'] as const;
+
+function requireString(args: ToolArgs, key: string): string {
+  const value = args[key];
+  if (typeof value !== 'string' || !value.trim()) throw new ArgumentError(`${key} is required.`);
+  return value.trim();
+}
+
+function optionalString(args: ToolArgs, key: string): string | undefined {
+  const value = args[key];
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') throw new ArgumentError(`${key} must be a string.`);
+  return value.trim();
+}
+
+function requireEnum<T extends string>(args: ToolArgs, key: string, allowed: readonly T[]): T {
+  const value = requireString(args, key);
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new ArgumentError(`${key} must be one of: ${allowed.join(', ')}.`);
+  }
+  return value as T;
+}
+
+/**
+ * Runtime tiers: poll is read; mutations are write.
+ * Jev classification is pending (tool-tiers.json) — do not assign admin until Jev rates them.
+ */
+export const CATALOG_TOOLS: readonly ToolDef[] = [
+  {
+    tier: 'read',
+    tool: {
+      name: 'traceless_mfa_poll',
+      description:
+        'Poll an active Traceless MFA challenge by transaction_id. Returns mfa_status (PENDING, COMPLETE, DENIED, TIMEOUT, FAILED).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          transaction_id: {
+            type: 'string',
+            description: 'Transaction id returned when the MFA challenge was sent.',
+          },
+        },
+        required: ['transaction_id'],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    handler: async (args, creds) => mfaPoll(creds.orgUuid, requireString(args, 'transaction_id')),
+  },
+  {
+    tier: 'write',
+    tool: {
+      name: 'traceless_mfa_send',
+      description:
+        'Send a Traceless MFA / identity-verification challenge (email, sms, ticket, duo_push, ms_push, or okta_push).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mfa_type: {
+            type: 'string',
+            enum: [...MFA_TYPES],
+            description: 'Delivery route for the MFA challenge.',
+          },
+          recipient_email: {
+            type: 'string',
+            description: 'Email for the challenge (required for ticket and hardware push).',
+          },
+          recipient_phone: {
+            type: 'string',
+            description: 'Phone number for SMS MFA when email is not used.',
+          },
+          source_id: {
+            type: 'string',
+            description: 'Ticket id for paper trail (required for ticket MFA).',
+          },
+          platform: {
+            type: 'string',
+            enum: [...PSA_PLATFORMS],
+            description: 'PSA code for ticket MFA: cw, sn, at, or halo.',
+          },
+        },
+        required: ['mfa_type'],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    handler: async (args, creds) => {
+      const mfa_type = requireEnum(args, 'mfa_type', MFA_TYPES);
+      const body: Record<string, unknown> = { mfa_type };
+      const email = optionalString(args, 'recipient_email');
+      const phone = optionalString(args, 'recipient_phone');
+      if (email) body.recipient_email = email;
+      if (phone) body.recipient_phone = phone;
+      if (!email && !phone) throw new ArgumentError('recipient_email or recipient_phone is required.');
+      const source_id = optionalString(args, 'source_id');
+      const platform = optionalString(args, 'platform');
+      if (mfa_type === 'ticket') {
+        if (!source_id) throw new ArgumentError('source_id is required for ticket MFA.');
+        if (!platform) throw new ArgumentError('platform is required for ticket MFA.');
+        if (!(PSA_PLATFORMS as readonly string[]).includes(platform)) {
+          throw new ArgumentError(`platform must be one of: ${PSA_PLATFORMS.join(', ')}.`);
+        }
+        body.source_id = source_id;
+        body.platform = platform;
+      } else {
+        if (source_id) body.source_id = source_id;
+        if (platform) body.platform = platform;
+      }
+      return mfaSend(creds.orgUuid, body);
+    },
+  },
+  {
+    tier: 'write',
+    tool: {
+      name: 'traceless_mfa_complete',
+      description:
+        'Complete an email/sms/ticket Traceless MFA challenge with the 6-digit pin relayed by the user.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          transaction_id: {
+            type: 'string',
+            description: 'Transaction id of the active MFA challenge.',
+          },
+          mfa_pin: {
+            type: 'string',
+            description: 'Six-digit MFA pin.',
+          },
+          status: {
+            type: 'string',
+            description: 'Must be the string "complete".',
+            default: 'complete',
+          },
+        },
+        required: ['transaction_id', 'mfa_pin'],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    handler: async (args, creds) => {
+      const status = optionalString(args, 'status') ?? 'complete';
+      if (status !== 'complete') throw new ArgumentError('status must be "complete".');
+      const mfa_pin = requireString(args, 'mfa_pin');
+      if (!/^\d{6}$/.test(mfa_pin)) throw new ArgumentError('mfa_pin must be exactly 6 digits.');
+      return mfaComplete(creds.orgUuid, requireString(args, 'transaction_id'), { status, mfa_pin });
+    },
+  },
+  {
+    tier: 'write',
+    tool: {
+      name: 'traceless_trace_start',
+      description:
+        'Wrap a text payload (secret / password-reset details) in a Traceless Trace and optionally deliver it by email or SMS.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          payload: {
+            type: 'string',
+            description: 'Secret text to wrap in the Trace.',
+          },
+          recipient_email: {
+            type: 'string',
+            description: 'Email to send the Trace to.',
+          },
+          recipient_phone: {
+            type: 'string',
+            description: 'Phone number to SMS the Trace to (if no email).',
+          },
+          passphrase: {
+            type: 'string',
+            description: 'Optional passphrase required to access the Trace.',
+          },
+          send_to_user: {
+            type: 'boolean',
+            description: 'Whether to send the Trace to the user (default true).',
+          },
+          ttl: {
+            type: 'integer',
+            description: 'Lifetime in seconds (default 86400).',
+            minimum: 1,
+          },
+        },
+        required: ['payload'],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    handler: async (args, creds) => {
+      const body: Record<string, unknown> = { payload: requireString(args, 'payload') };
+      const email = optionalString(args, 'recipient_email');
+      const phone = optionalString(args, 'recipient_phone');
+      if (email) body.recipient_email = email;
+      if (phone) body.recipient_phone = phone;
+      const passphrase = optionalString(args, 'passphrase');
+      if (passphrase) body.passphrase = passphrase;
+      if (args.send_to_user !== undefined) {
+        if (typeof args.send_to_user !== 'boolean') throw new ArgumentError('send_to_user must be a boolean.');
+        body.send_to_user = args.send_to_user;
+      }
+      if (args.ttl !== undefined) {
+        if (typeof args.ttl !== 'number' || !Number.isInteger(args.ttl) || args.ttl < 1) {
+          throw new ArgumentError('ttl must be a positive integer.');
+        }
+        body.ttl = args.ttl;
+      }
+      return traceStart(creds.orgUuid, body);
+    },
+  },
+  {
+    tier: 'write',
+    tool: {
+      name: 'traceless_password_generate',
+      description:
+        'Generate a password via Traceless (traceless_simple, traceless_strong, or sha256). The password is returned into model context — treat as sensitive.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          password_type: {
+            type: 'string',
+            enum: [...PASSWORD_TYPES],
+            description: 'Password generation profile.',
+          },
+        },
+        required: ['password_type'],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    handler: async (args, creds) =>
+      passwordGenerate(creds.orgUuid, { password_type: requireEnum(args, 'password_type', PASSWORD_TYPES) }),
+  },
+];
