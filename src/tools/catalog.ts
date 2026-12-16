@@ -34,12 +34,12 @@ function requireEnum<T extends string>(args: ToolArgs, key: string, allowed: rea
 }
 
 /**
- * Runtime tiers: poll is read; mutations are write.
- * Jev classification is pending (tool-tiers.json) — do not assign admin until Jev rates them.
+ * Runtime tiers match Jev (TypeSafe jev-latest, 2026-12-16): all five tools are admin.
+ * MCP annotations still reflect HTTP behavior (poll is a non-mutating GET).
  */
 export const CATALOG_TOOLS: readonly ToolDef[] = [
   {
-    tier: 'read',
+    tier: 'admin',
     tool: {
       name: 'traceless_mfa_poll',
       description:
@@ -60,7 +60,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     handler: async (args, creds) => mfaPoll(creds.orgUuid, requireString(args, 'transaction_id')),
   },
   {
-    tier: 'write',
+    tier: 'admin',
     tool: {
       name: 'traceless_mfa_send',
       description:
@@ -122,7 +122,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     },
   },
   {
-    tier: 'write',
+    tier: 'admin',
     tool: {
       name: 'traceless_mfa_complete',
       description:
@@ -158,7 +158,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     },
   },
   {
-    tier: 'write',
+    tier: 'admin',
     tool: {
       name: 'traceless_trace_start',
       description:
@@ -219,7 +219,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     },
   },
   {
-    tier: 'write',
+    tier: 'admin',
     tool: {
       name: 'traceless_password_generate',
       description:

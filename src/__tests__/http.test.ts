@@ -153,14 +153,21 @@ describe('HTTP /health and /mcp', () => {
     expect(body.result?.tools?.map((t) => t.name)).toContain('traceless_mfa_poll');
   });
 
-  it('narrows tools via X-Conduit-Tool-Tiers', async () => {
+  it('narrows tools via X-Conduit-Tool-Tiers (admin-only catalog)', async () => {
     const port = await listen();
-    const res = await post(port, listTools, {
+    const empty = await post(port, listTools, {
       'x-gateway-s2s': mint(FAKE_S2S_SECRET),
       ...gatewayHeaders,
       'x-conduit-tool-tiers': 'read',
     });
-    const body = (await res.json()) as RpcResult;
-    expect(body.result?.tools?.map((t) => t.name)).toEqual(['traceless_mfa_poll']);
+    expect(((await empty.json()) as RpcResult).result?.tools).toEqual([]);
+
+    const admin = await post(port, listTools, {
+      'x-gateway-s2s': mint(FAKE_S2S_SECRET),
+      ...gatewayHeaders,
+      'x-conduit-tool-tiers': 'admin',
+    });
+    const body = (await admin.json()) as RpcResult;
+    expect(body.result?.tools).toHaveLength(TOOL_COUNT);
   });
 });

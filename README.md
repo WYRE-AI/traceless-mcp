@@ -6,13 +6,13 @@ WYRE-owned REST sidecar MCP for the [Traceless](https://traceless.com) API (cust
 
 | Tool | Upstream | Runtime tier |
 | --- | --- | --- |
-| `traceless_mfa_poll` | `GET /api/v1/mfa/{org_uuid}/poll/{transaction_id}` | `read` |
-| `traceless_mfa_send` | `POST /api/v1/mfa/{org_uuid}` | `write` |
-| `traceless_mfa_complete` | `POST /api/v1/mfa/{org_uuid}/complete/{transaction_id}` | `write` |
-| `traceless_trace_start` | `POST /api/v1/trace/{org_uuid}` | `write` |
-| `traceless_password_generate` | `POST /api/v1/password/{org_uuid}` | `write` |
+| `traceless_mfa_poll` | `GET /api/v1/mfa/{org_uuid}/poll/{transaction_id}` | `admin` |
+| `traceless_mfa_send` | `POST /api/v1/mfa/{org_uuid}` | `admin` |
+| `traceless_mfa_complete` | `POST /api/v1/mfa/{org_uuid}/complete/{transaction_id}` | `admin` |
+| `traceless_trace_start` | `POST /api/v1/trace/{org_uuid}` | `admin` |
+| `traceless_password_generate` | `POST /api/v1/password/{org_uuid}` | `admin` |
 
-Jev (TypeSafe) classification is recorded in [`tool-tiers.json`](./tool-tiers.json). Until Jev is reachable, every tool is `pending-jev`. Runtime tiers use `read` / `write` only — unclassified tools are **never** defaulted to `admin`.
+Jev (TypeSafe `jev-latest`, 2026-12-16) classified every tool as `admin` (poll confidence 0.38). Ratings are recorded in [`tool-tiers.json`](./tool-tiers.json); runtime enforcement matches.
 
 ## Auth
 
@@ -56,7 +56,6 @@ See `.env.example`. Never commit real secrets; never log `CONDUIT_S2S_SECRET` or
 
 1. Traceless request-signing algorithm not published.
 2. Production API host unconfirmed (`dev.traceless.io` NXDOMAIN).
-3. Jev classification pending (`tool-tiers.json`).
-4. No container image published yet (this PR is draft scaffold only).
+3. No container image published yet (this PR is draft scaffold only).
 
 Layout follows `WYRE-AI/gorelo-mcp` / `WYRE-AI/foundu-mcp`.

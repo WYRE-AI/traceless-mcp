@@ -44,7 +44,7 @@ ENV NODE_ENV=production \
     MCP_HTTP_PORT=8080 \
     MCP_HTTP_HOST=0.0.0.0 \
     AUTH_MODE=gateway \
-    TRACELESS_TOOL_TIERS=read,write
+    TRACELESS_TOOL_TIERS=admin
 
 CMD ["node", "dist/http.js"]
 

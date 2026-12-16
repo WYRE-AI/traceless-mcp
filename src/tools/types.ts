@@ -7,10 +7,7 @@ export type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 export type ToolArgs = Record<string, unknown>;
 
 export interface ToolDef {
-  /**
-   * Runtime Conduit tier. Until Jev classifies (see tool-tiers.json), write
-   * tools use `write` — never default unclassified tools to `admin`.
-   */
+  /** Runtime Conduit tier. Matches Jev ratings in tool-tiers.json. */
   tier: ToolTier;
   tool: Tool;
   handler: (args: ToolArgs, creds: TracelessCredentials) => Promise<unknown>;

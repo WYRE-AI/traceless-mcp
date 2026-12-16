@@ -29,40 +29,41 @@ describe('tool catalog', () => {
     for (const n of names) expect(n).toMatch(/^traceless_[a-z_]+$/);
   });
 
-  it('never assigns admin at runtime while Jev is pending', () => {
+  it('assigns admin at runtime for every tool (Jev jev-latest)', () => {
     for (const d of ALL_TOOL_DEFS) {
-      expect(d.tier, d.tool.name).not.toBe('admin');
-    }
-    expect(ALL_TOOL_DEFS.find((d) => d.tool.name === 'traceless_mfa_poll')!.tier).toBe('read');
-    for (const name of [
-      'traceless_mfa_send',
-      'traceless_mfa_complete',
-      'traceless_trace_start',
-      'traceless_password_generate',
-    ]) {
-      expect(ALL_TOOL_DEFS.find((d) => d.tool.name === name)!.tier).toBe('write');
+      expect(d.tier, d.tool.name).toBe('admin');
     }
   });
 
-  it('records pending-jev in tool-tiers.json for every tool', () => {
+  it('records classified-jev admin ratings in tool-tiers.json', () => {
     const tiers = JSON.parse(readFileSync(new URL('../../tool-tiers.json', import.meta.url), 'utf8')) as {
       status: string;
-      tools: Array<{ name: string; tier: string }>;
+      model: string;
+      classifiedAt: string;
+      tools: Array<{ name: string; tier: string; runtimeTier: string; confidence?: number }>;
     };
-    expect(tiers.status).toBe('pending-jev');
+    expect(tiers.status).toBe('classified-jev');
+    expect(tiers.model).toBe('jev-latest');
+    expect(tiers.classifiedAt).toBe('2026-12-16');
     expect(tiers.tools).toHaveLength(TOOL_COUNT);
-    for (const t of tiers.tools) expect(t.tier).toBe('pending-jev');
+    for (const t of tiers.tools) {
+      expect(t.tier).toBe('admin');
+      expect(t.runtimeTier).toBe('admin');
+    }
+    const poll = tiers.tools.find((t) => t.name === 'traceless_mfa_poll');
+    expect(poll?.confidence).toBe(0.38);
     const catalogNames = new Set(ALL_TOOL_DEFS.map((d) => d.tool.name));
     for (const t of tiers.tools) expect(catalogNames.has(t.name)).toBe(true);
   });
 
-  it('defaults to read+write and never widens via the tier header', () => {
-    expect([...DEFAULT_TIERS]).toEqual(['read', 'write']);
+  it('defaults to admin and never widens via the tier header', () => {
+    expect([...DEFAULT_TIERS]).toEqual(['admin']);
     expect([...ALL_TIERS]).toEqual(['read', 'write', 'admin']);
     const configured = parseToolTiers(undefined);
-    expect([...narrowTiers(configured, 'admin')]).toEqual([]);
-    expect([...narrowTiers(configured, 'read')]).toEqual(['read']);
-    expect(buildToolset(narrowTiers(configured, 'read')).tools.map((t) => t.name)).toEqual(['traceless_mfa_poll']);
+    expect([...narrowTiers(configured, 'read')]).toEqual([]);
+    expect([...narrowTiers(configured, 'admin')]).toEqual(['admin']);
+    expect(buildToolset(narrowTiers(configured, 'read')).tools).toEqual([]);
+    expect(buildToolset(configured).tools).toHaveLength(TOOL_COUNT);
   });
 
   it('every input schema is closed', () => {

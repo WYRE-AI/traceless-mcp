@@ -1,14 +1,14 @@
 /**
  * Tool tiers mirror the Conduit fleet contract (read / write / admin).
- * Runtime tool assignments intentionally omit admin until Jev classifies
- * (see tool-tiers.json). Unclassified tools must never default to admin.
+ * Jev (TypeSafe jev-latest, 2026-12-16) rated every Traceless tool admin;
+ * see tool-tiers.json. Runtime enforcement matches those ratings.
  */
 export type ToolTier = 'read' | 'write' | 'admin';
 
 export const ALL_TIERS: readonly ToolTier[] = ['read', 'write', 'admin'];
 
-/** Default enabled tiers: read + write. Admin is known but unused until Jev. */
-export const DEFAULT_TIERS: readonly ToolTier[] = ['read', 'write'];
+/** Default enabled tiers: admin (all current tools are admin per Jev). */
+export const DEFAULT_TIERS: readonly ToolTier[] = ['admin'];
 
 /** Env var naming the enabled tool tiers. */
 export const TOOL_TIERS_ENV = 'TRACELESS_TOOL_TIERS';
