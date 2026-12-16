@@ -25,12 +25,25 @@ function optionalString(args: ToolArgs, key: string): string | undefined {
   return value.trim();
 }
 
+function optionalPreserveString(args: ToolArgs, key: string): string | undefined {
+  const value = args[key];
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') throw new ArgumentError(`${key} must be a string.`);
+  return value;
+}
+
 function requireEnum<T extends string>(args: ToolArgs, key: string, allowed: readonly T[]): T {
   const value = requireString(args, key);
   if (!(allowed as readonly string[]).includes(value)) {
     throw new ArgumentError(`${key} must be one of: ${allowed.join(', ')}.`);
   }
   return value as T;
+}
+
+function requireStringPreserve(args: ToolArgs, key: string): string {
+  const value = args[key];
+  if (typeof value !== 'string' || !value.trim()) throw new ArgumentError(`${key} is required.`);
+  return value;
 }
 
 /**
@@ -106,7 +119,9 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       if (!email && !phone) throw new ArgumentError('recipient_email or recipient_phone is required.');
       const source_id = optionalString(args, 'source_id');
       const platform = optionalString(args, 'platform');
+      const requiresEmail = mfa_type !== 'sms';
       if (mfa_type === 'ticket') {
+        if (!email) throw new ArgumentError('recipient_email is required for ticket MFA.');
         if (!source_id) throw new ArgumentError('source_id is required for ticket MFA.');
         if (!platform) throw new ArgumentError('platform is required for ticket MFA.');
         if (!(PSA_PLATFORMS as readonly string[]).includes(platform)) {
@@ -114,6 +129,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
         }
         body.source_id = source_id;
         body.platform = platform;
+      } else if (requiresEmail && !email) {
+        throw new ArgumentError('recipient_email is required for this MFA method.');
       } else {
         if (source_id) body.source_id = source_id;
         if (platform) body.platform = platform;
@@ -198,12 +215,12 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     handler: async (args, creds) => {
-      const body: Record<string, unknown> = { payload: requireString(args, 'payload') };
+      const body: Record<string, unknown> = { payload: requireStringPreserve(args, 'payload') };
       const email = optionalString(args, 'recipient_email');
       const phone = optionalString(args, 'recipient_phone');
       if (email) body.recipient_email = email;
       if (phone) body.recipient_phone = phone;
-      const passphrase = optionalString(args, 'passphrase');
+      const passphrase = optionalPreserveString(args, 'passphrase');
       if (passphrase) body.passphrase = passphrase;
       if (args.send_to_user !== undefined) {
         if (typeof args.send_to_user !== 'boolean') throw new ArgumentError('send_to_user must be a boolean.');

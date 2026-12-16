@@ -42,6 +42,9 @@ function isKnownError(err: unknown): err is Error {
 }
 
 function describeError(err: unknown): string {
+  if (err instanceof TracelessApiError && err.status !== undefined) {
+    return `${err.message} (HTTP ${err.status})`;
+  }
   if (isKnownError(err)) return err.message;
   return 'Unexpected internal error while calling the Traceless API.';
 }

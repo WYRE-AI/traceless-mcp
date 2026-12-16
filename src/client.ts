@@ -160,10 +160,17 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
   }
 
   if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
     throw new TracelessApiError(`Traceless API returned unexpected redirect (${res.status}).`, res.status);
   }
 
-  const text = await readBody(res);
+  let text: string;
+  try {
+    text = await readBody(res);
+  } catch (err) {
+    if (err instanceof TracelessApiError) throw err;
+    throw new TracelessApiError('Failed to read the Traceless API response.', res.status);
+  }
   let parsed: unknown = undefined;
   if (text) {
     try {

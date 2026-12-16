@@ -117,4 +117,75 @@ describe('tool dispatch against mocked upstream', () => {
     expect(textOf(res)).toContain('[REDACTED]');
     expect(textOf(res)).not.toContain('SuperSecretPass1!');
   });
+
+  it('includes the upstream status in tool error output', async () => {
+    __setSignRequestForTests(() => ({}));
+    mockUpstream([
+      always(() =>
+        new Response(JSON.stringify({ message: 'Try later' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () => toolset.dispatch('traceless_mfa_poll', { transaction_id: 'tx1' }));
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toContain('Try later');
+    expect(textOf(res)).toContain('(HTTP 429)');
+  });
+
+  it('requires an email for ticket and hardware-push MFA while allowing phone-only SMS', async () => {
+    __setSignRequestForTests(() => ({}));
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const duoPush = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_send', {
+        mfa_type: 'duo_push',
+        recipient_phone: '+15551234567',
+      }),
+    );
+    expect(duoPush.isError).toBe(true);
+    expect(textOf(duoPush)).toContain('recipient_email is required for this MFA method.');
+
+    const ticket = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_send', {
+        mfa_type: 'ticket',
+        recipient_phone: '+15551234567',
+        source_id: 'source-id',
+        platform: 'cw',
+      }),
+    );
+    expect(ticket.isError).toBe(true);
+    expect(textOf(ticket)).toContain('recipient_email is required for ticket MFA.');
+
+    const smsMock = mockUpstream([always(() => jsonResponse({ success: true }))]);
+    const sms = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_send', {
+        mfa_type: 'sms',
+        recipient_phone: '+15551234567',
+      }),
+    );
+    expect(sms.isError).toBeFalsy();
+  });
+
+  it('preserves payload and passphrase contents', async () => {
+    __setSignRequestForTests(() => ({}));
+    const { calls } = mockUpstream([always(() => jsonResponse({ success: true }))]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_trace_start', {
+        payload: '  secret payload  ',
+        passphrase: '  secret passphrase  ',
+        recipient_email: 'user@example.com',
+        send_to_user: true,
+      }),
+    );
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse(String(calls[0].body))).toEqual({
+      payload: '  secret payload  ',
+      recipient_email: 'user@example.com',
+      passphrase: '  secret passphrase  ',
+      send_to_user: true,
+    });
+  });
 });
