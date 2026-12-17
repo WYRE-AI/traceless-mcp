@@ -67,6 +67,6 @@ export function mockUpstream(routes: Route[] = []) {
   return { calls, fetchMock };
 }
 
-export function always(respond: (call: RecordedCall) => Response): Route {
+export function always(respond: (call: RecordedCall) => Response | Promise<Response>): Route {
   return (call) => respond(call);
 }

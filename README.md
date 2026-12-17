@@ -36,6 +36,10 @@ Jev (TypeSafe `jev-latest`, 2026-12-16) classified every tool as `admin` (poll c
 - `POST /mcp` — MCP Streamable HTTP (stateless)
 - `GET /health` — liveness only (no credentials)
 
+## Deploy notes
+
+**`maxReplicas` must be `1`** for this sidecar until MFA complete lockout uses a shared store. Failed-PIN lockout (`traceless_mfa_complete`) is process-local in-memory state: extra replicas each get their own counter and an attacker can multiply attempts by the replica count. Keep Azure Container Apps (or equivalent) at a single replica, or enforce an equivalent per-org/per-transaction limit in Conduit.
+
 ## Development
 
 ```bash

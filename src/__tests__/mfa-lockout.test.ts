@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  admitMfaCompleteAttempt,
   assertMfaCompleteAllowed,
+  MFA_LOCKOUT_MAX_ENTRIES,
   MFA_LOCKOUT_TTL_MS,
   MFA_MAX_FAILED_ATTEMPTS,
   mfaLockoutSizeForTests,
@@ -58,5 +60,42 @@ describe('MFA complete lockout', () => {
     expect(() => assertMfaCompleteAllowed('org-a', 'tx-1')).toThrow(ArgumentError);
     vi.advanceTimersByTime(MFA_LOCKOUT_TTL_MS + 1);
     expect(() => assertMfaCompleteAllowed('org-a', 'tx-1')).not.toThrow();
+  });
+
+  it('lower-cases transaction_id so case variants share one counter', () => {
+    for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS; i += 1) {
+      try {
+        recordMfaCompleteFailure('ORG-A', 'TX-Mixed');
+      } catch {
+        // locked
+      }
+    }
+    expect(() => assertMfaCompleteAllowed('org-a', 'tx-mixed')).toThrow(/locked/i);
+    expect(() => admitMfaCompleteAttempt('Org-A', 'Tx-Mixed')).toThrow(/locked/i);
+  });
+
+  it('never evicts an active lock when the store is flooded with junk ids', () => {
+    for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS; i += 1) {
+      try {
+        recordMfaCompleteFailure('org-a', 'tx-keep');
+      } catch {
+        // locked
+      }
+    }
+    expect(() => assertMfaCompleteAllowed('org-a', 'tx-keep')).toThrow(/locked/i);
+
+    for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 50; i += 1) {
+      recordMfaCompleteFailure('org-flood', `junk-${i}`);
+    }
+
+    expect(() => assertMfaCompleteAllowed('org-a', 'tx-keep')).toThrow(/locked/i);
+    expect(() => admitMfaCompleteAttempt('org-a', 'tx-keep')).toThrow(/locked/i);
+  });
+
+  it('admits at most MFA_MAX_FAILED_ATTEMPTS in-flight attempts before any failure', () => {
+    for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS; i += 1) {
+      expect(() => admitMfaCompleteAttempt('org-a', 'tx-parallel')).not.toThrow();
+    }
+    expect(() => admitMfaCompleteAttempt('org-a', 'tx-parallel')).toThrow(/locked/i);
   });
 });

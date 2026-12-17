@@ -6,9 +6,10 @@ import {
   traceStart,
 } from '../client.js';
 import {
-  assertMfaCompleteAllowed,
+  admitMfaCompleteAttempt,
   recordMfaCompleteFailure,
   recordMfaCompleteSuccess,
+  releaseMfaCompleteAttempt,
 } from '../mfa-lockout.js';
 import { addRedactionSecret } from '../redaction-scope.js';
 import { ArgumentError, TracelessApiError } from '../types.js';
@@ -20,6 +21,9 @@ const PSA_PLATFORMS = ['cw', 'sn', 'at', 'halo'] as const;
 
 /** Hard cap on MFA PIN length (exactly six digits; reject anything longer first). */
 export const MAX_MFA_PIN_LENGTH = 6;
+
+/** Minimum Trace passphrase length so redaction always covers accepted values. */
+export const MIN_PASSPHRASE_LENGTH = 8;
 
 /**
  * Short Trace lifetime for generated-password delivery (15 minutes).
@@ -63,6 +67,17 @@ function requireStringPreserve(args: ToolArgs, key: string): string {
   const value = args[key];
   if (typeof value !== 'string' || !value.trim()) throw new ArgumentError(`${key} is required.`);
   return value;
+}
+
+/** Optional passphrase; rejects short values so error redaction cannot skip them. */
+function optionalPassphrase(args: ToolArgs): string | undefined {
+  const passphrase = optionalPreserveString(args, 'passphrase');
+  if (passphrase === undefined) return undefined;
+  if (passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new ArgumentError(`passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`);
+  }
+  addRedactionSecret(passphrase);
+  return passphrase;
 }
 
 /**
@@ -195,7 +210,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       }
       if (!/^\d{6}$/.test(mfa_pin)) throw new ArgumentError('mfa_pin must be exactly 6 digits.');
       addRedactionSecret(mfa_pin);
-      assertMfaCompleteAllowed(creds.orgUuid, transaction_id);
+      // Reserve a slot before the vendor call so parallel completions cannot exceed the cap.
+      admitMfaCompleteAttempt(creds.orgUuid, transaction_id);
       try {
         const result = await mfaComplete(creds.orgUuid, transaction_id, { status, mfa_pin });
         if (
@@ -204,7 +220,6 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
           'success' in result &&
           (result as { success: unknown }).success === false
         ) {
-          recordMfaCompleteFailure(creds.orgUuid, transaction_id);
           const message =
             'message' in result && typeof (result as { message: unknown }).message === 'string'
               ? (result as { message: string }).message
@@ -214,14 +229,18 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
         recordMfaCompleteSuccess(creds.orgUuid, transaction_id);
         return result;
       } catch (err) {
-        if (err instanceof ArgumentError) throw err;
         if (err instanceof TracelessApiError) {
           try {
             recordMfaCompleteFailure(creds.orgUuid, transaction_id);
           } catch (lockErr) {
-            if (lockErr instanceof ArgumentError) throw lockErr;
+            if (lockErr instanceof ArgumentError) {
+              // Preserve vendor status when this attempt triggers lockout.
+              throw new TracelessApiError(lockErr.message, err.status);
+            }
           }
+          throw err;
         }
+        releaseMfaCompleteAttempt(creds.orgUuid, transaction_id);
         throw err;
       }
     },
@@ -249,7 +268,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
           },
           passphrase: {
             type: 'string',
-            description: 'Optional passphrase required to access the Trace.',
+            description: `Optional passphrase required to access the Trace (min ${MIN_PASSPHRASE_LENGTH} characters).`,
+            minLength: MIN_PASSPHRASE_LENGTH,
           },
           send_to_user: {
             type: 'boolean',
@@ -274,11 +294,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       const phone = optionalString(args, 'recipient_phone');
       if (email) body.recipient_email = email;
       if (phone) body.recipient_phone = phone;
-      const passphrase = optionalPreserveString(args, 'passphrase');
-      if (passphrase) {
-        addRedactionSecret(passphrase);
-        body.passphrase = passphrase;
-      }
+      const passphrase = optionalPassphrase(args);
+      if (passphrase) body.passphrase = passphrase;
       if (args.send_to_user !== undefined) {
         if (typeof args.send_to_user !== 'boolean') throw new ArgumentError('send_to_user must be a boolean.');
         body.send_to_user = args.send_to_user;
@@ -323,8 +340,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
           },
           passphrase: {
             type: 'string',
-            description:
-              'Optional Trace passphrase the caller will share out of band. Never returned or logged by this tool.',
+            description: `Optional Trace passphrase the caller will share out of band (min ${MIN_PASSPHRASE_LENGTH} characters). Never returned or logged by this tool.`,
+            minLength: MIN_PASSPHRASE_LENGTH,
           },
         },
         required: ['password_type'],
@@ -338,6 +355,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       if (!recipient_email && !recipient_phone) {
         throw new ArgumentError('recipient_email or recipient_phone is required to deliver the generated password.');
       }
+      // Validate passphrase before any vendor call so short values never leave the sidecar.
+      const passphrase = optionalPassphrase(args);
 
       const generated = await passwordGenerate(creds.orgUuid, {
         password_type: requireEnum(args, 'password_type', PASSWORD_TYPES),
@@ -357,9 +376,6 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
         throw new ArgumentError('Traceless returned an empty password; refusing to create a Trace.');
       }
       addRedactionSecret(password);
-
-      const passphrase = optionalPreserveString(args, 'passphrase');
-      if (passphrase) addRedactionSecret(passphrase);
 
       // ApiTrace fields per https://assets.traceless.io/Traceless%20API%20v1.3.pdf — no max_views.
       const traceBody: Record<string, unknown> = {

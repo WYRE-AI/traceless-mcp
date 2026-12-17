@@ -246,7 +246,7 @@ describe('tool dispatch against mocked upstream', () => {
     expect(textOf(res)).not.toContain('AnotherSecretPass2!');
   });
 
-  it('locks MFA complete after too many failed PIN attempts', async () => {
+  it('locks MFA complete after too many failed PIN attempts and keeps vendor status', async () => {
     __setSignRequestForTests(() => ({}));
     mockUpstream([
       always(
@@ -264,18 +264,90 @@ describe('tool dispatch against mocked upstream', () => {
       );
       expect(res.isError).toBe(true);
       expect(textOf(res)).toContain('Invalid PIN');
+      expect(textOf(res)).toContain('(HTTP 400)');
     }
     const locked = await runWithCredentials(FAKE_CREDS, () =>
       toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-lock', mfa_pin: '111111' }),
     );
     expect(locked.isError).toBe(true);
     expect(textOf(locked)).toMatch(/locked/i);
+    expect(textOf(locked)).toContain('(HTTP 400)');
 
     const stillLocked = await runWithCredentials(FAKE_CREDS, () =>
       toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-lock', mfa_pin: '222222' }),
     );
     expect(stillLocked.isError).toBe(true);
     expect(textOf(stillLocked)).toMatch(/locked/i);
+    // Locally blocked — no new vendor call, so no vendor status required.
+    expect(textOf(stillLocked)).not.toContain('(HTTP 400)');
+  });
+
+  it('counts HTTP 200 success:false MFA completions once toward the lockout', async () => {
+    __setSignRequestForTests(() => ({}));
+    let vendorCalls = 0;
+    mockUpstream([
+      always(() => {
+        vendorCalls += 1;
+        return jsonResponse({ success: false, message: 'PIN rejected' });
+      }),
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS; i += 1) {
+      const res = await runWithCredentials(FAKE_CREDS, () =>
+        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-false', mfa_pin: '333333' }),
+      );
+      expect(res.isError).toBe(true);
+    }
+    expect(vendorCalls).toBe(MFA_MAX_FAILED_ATTEMPTS);
+    const blocked = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-false', mfa_pin: '333333' }),
+    );
+    expect(blocked.isError).toBe(true);
+    expect(textOf(blocked)).toMatch(/locked/i);
+    expect(vendorCalls).toBe(MFA_MAX_FAILED_ATTEMPTS);
+  });
+
+  it('admits at most five parallel MFA completions against one transaction', async () => {
+    __setSignRequestForTests(() => ({}));
+    let vendorCalls = 0;
+    mockUpstream([
+      always(async () => {
+        vendorCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return new Response(JSON.stringify({ message: 'Invalid PIN' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        runWithCredentials(FAKE_CREDS, () =>
+          toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-parallel', mfa_pin: '444444' }),
+        ),
+      ),
+    );
+    expect(vendorCalls).toBe(MFA_MAX_FAILED_ATTEMPTS);
+    expect(results.filter((r) => r.isError).length).toBe(10);
+    const lockedCount = results.filter((r) => /locked/i.test(textOf(r))).length;
+    expect(lockedCount).toBeGreaterThanOrEqual(5);
+  });
+
+  it('rejects short Trace passphrases before any vendor call', async () => {
+    __setSignRequestForTests(() => ({}));
+    const { fetchMock } = mockUpstream();
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_password_generate', {
+        password_type: 'traceless_strong',
+        recipient_email: 'user@example.com',
+        passphrase: 'abc',
+      }),
+    );
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toMatch(/at least 8 characters/i);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('redacts the generated password on the tool error path', async () => {
