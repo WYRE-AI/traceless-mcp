@@ -1,8 +1,9 @@
 import { createHmac } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resetGatewayLock } from '../config.js';
+import { MAX_BODY_BYTES, resetGatewayLock } from '../config.js';
 import { resolveHttpConfig, s2sSecretProblem, startHttpServer, StartupError, type HttpConfig } from '../http.js';
 import { __setSignRequestForTests } from '../signing.js';
 import { resetToolsets } from '../tools/index.js';
@@ -201,5 +202,39 @@ describe('HTTP /health and /mcp', () => {
     });
     const body = (await admin.json()) as RpcResult;
     expect(body.result?.tools).toHaveLength(TOOL_COUNT);
+  });
+
+  it('returns 413 for a chunked body larger than MAX_BODY_BYTES', async () => {
+    const port = await listen();
+    const chunk = Buffer.alloc(64 * 1024, 0x61);
+    const oversized = Readable.from(
+      (async function* () {
+        let sent = 0;
+        while (sent <= MAX_BODY_BYTES) {
+          yield chunk;
+          sent += chunk.length;
+        }
+      })(),
+    );
+    const res = await fetch(
+      `http://127.0.0.1:${port}/mcp`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'x-gateway-s2s': mint(FAKE_S2S_SECRET),
+          ...gatewayHeaders,
+        },
+        // Stream body without Content-Length → Transfer-Encoding: chunked.
+        body: oversized,
+        // Node fetch requires duplex when body is a stream.
+        duplex: 'half',
+      } as unknown as RequestInit,
+    );
+    expect(res.status).toBe(413);
+    expect(res.headers.get('connection')?.toLowerCase()).toBe('close');
+    const body = (await res.json()) as { error?: string };
+    expect(body.error).toMatch(/exceeds/i);
   });
 });

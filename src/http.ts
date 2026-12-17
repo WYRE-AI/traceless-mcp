@@ -152,10 +152,30 @@ function headerValue(value: string | string[] | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  options?: { close?: boolean },
+): void {
   if (res.headersSent) return;
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+  };
+  if (options?.close) headers.Connection = 'close';
+  res.writeHead(status, headers);
   res.end(JSON.stringify(body));
+}
+
+/**
+ * Stop consuming the request body without destroying the IncomingMessage or
+ * its socket, so the caller can still write an error response. Remaining
+ * bytes are drained into the void; the response should use Connection: close.
+ */
+function abandonRequestBody(req: IncomingMessage): void {
+  req.pause();
+  req.resume();
 }
 
 function hostAllowed(req: IncomingMessage, allowed: ReadonlySet<string> | null): boolean {
@@ -180,14 +200,28 @@ class BodyTooLargeError extends Error {}
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const declared = Number.parseInt(req.headers['content-length'] ?? '', 10);
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw new BodyTooLargeError();
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    abandonRequestBody(req);
+    throw new BodyTooLargeError();
+  }
   const chunks: Buffer[] = [];
   let size = 0;
+  let tooLarge = false;
+  // destroyOnReturn: false so break/return does not destroy the socket before
+  // the 413 response can be written. Do not throw inside the loop — that still
+  // drives iterator cleanup; break, abandon leftover bytes, then throw.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    const buf = chunk as Buffer;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     size += buf.length;
-    if (size > MAX_BODY_BYTES) throw new BodyTooLargeError();
+    if (size > MAX_BODY_BYTES) {
+      tooLarge = true;
+      break;
+    }
     chunks.push(buf);
+  }
+  if (tooLarge) {
+    abandonRequestBody(req);
+    throw new BodyTooLargeError();
   }
   const text = Buffer.concat(chunks).toString('utf8');
   return text ? JSON.parse(text) : undefined;
@@ -254,7 +288,10 @@ export async function startHttpServer(config: HttpConfig = resolveHttpConfig()):
       body = await readJsonBody(req);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
-        sendJson(res, 413, { error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` });
+        // Connection: close after a partial/abandoned body so the socket is
+        // torn down only once the 413 has been flushed — never req.destroy()
+        // before writeHead/end.
+        sendJson(res, 413, { error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { close: true });
       } else {
         sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null });
       }
