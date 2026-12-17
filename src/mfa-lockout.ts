@@ -10,9 +10,12 @@
  * - Org-budget capacity is reserved at admit so settlement cannot lose a failure
  *   when the org map is saturated with locked entries.
  * - Store is hard-capped and fails closed (never grows past the max).
- * - Active locks, in-flight reservations, and unexpired failure history are
- *   never evicted; at capacity the store fails closed instead of resetting
- *   another org/challenge's counters.
+ * - Active locks, in-flight reservations, completed markers, and unexpired
+ *   failure history are never evicted; at capacity the store fails closed
+ *   instead of resetting another org/challenge's counters.
+ * - A successful complete marks the challenge completed while sibling
+ *   reservations remain; new admits for that transaction are refused until
+ *   every reservation settles and the entry is deleted.
  *
  * Process-local: deploy with maxReplicas=1 (enforced at HTTP startup) or ACK
  * a Conduit/shared equivalent. See README.
@@ -44,6 +47,11 @@ interface ChallengeEntry {
   failures: number;
   /** Tokens for attempts admitted but not yet settled. */
   reservations: Set<string>;
+  /**
+   * Terminal success marker. Set when one reservation succeeds while siblings
+   * are still in flight; blocks new admits until all reservations settle.
+   */
+  completed?: boolean;
   lockedUntil?: number;
   expiresAt: number;
 }
@@ -73,10 +81,11 @@ function isActivelyLocked(lockedUntil: number | undefined, now = Date.now()): bo
 
 function challengeProtected(entry: ChallengeEntry, now = Date.now()): boolean {
   // Unexpired failure counts must survive capacity pressure — never silently reset.
-  // Expired history is droppable (TTL elapsed); active locks / in-flight always stay.
+  // Expired history is droppable (TTL elapsed); active locks / in-flight / completed stay.
   return (
     isActivelyLocked(entry.lockedUntil, now) ||
     entry.reservations.size > 0 ||
+    entry.completed === true ||
     (entry.failures > 0 && now < entry.expiresAt)
   );
 }
@@ -91,7 +100,9 @@ function orgProtected(entry: OrgBudgetEntry, now = Date.now()): boolean {
 
 function purgeExpiredChallenge(k: string, entry: ChallengeEntry, now = Date.now()): ChallengeEntry | undefined {
   if (now < entry.expiresAt) return entry;
-  if (isActivelyLocked(entry.lockedUntil, now)) return entry;
+  // Keep in-flight and active locks past TTL; completed entries without
+  // remaining work should already have been deleted on settlement.
+  if (isActivelyLocked(entry.lockedUntil, now) || entry.reservations.size > 0) return entry;
   challenges.delete(k);
   return undefined;
 }
@@ -137,6 +148,10 @@ function challengeLockMessage(): string {
   return 'MFA complete is locked for this transaction after too many failed PIN attempts. Start a new challenge.';
 }
 
+function challengeCompletedMessage(): string {
+  return 'MFA complete already succeeded for this transaction. Start a new challenge.';
+}
+
 function orgLockMessage(): string {
   return 'MFA complete is locked for this organization after too many failed PIN attempts. Retry later.';
 }
@@ -148,8 +163,14 @@ function orgCapMessage(): string {
 function purgeExpiredChallengeCapacity(now = Date.now()): void {
   for (const [candidate, entry] of challenges) {
     if (now < entry.expiresAt) continue;
-    // TTL elapsed: drop unless an active lock or in-flight reservation remains.
-    if (isActivelyLocked(entry.lockedUntil, now) || entry.reservations.size > 0) continue;
+    // TTL elapsed: drop unless an active lock, in-flight, or completed marker remains.
+    if (
+      isActivelyLocked(entry.lockedUntil, now) ||
+      entry.reservations.size > 0 ||
+      entry.completed === true
+    ) {
+      continue;
+    }
     challenges.delete(candidate);
   }
 }
@@ -246,15 +267,37 @@ function assertOrgAllowed(orgUuid: string): void {
   clearExpiredOrgLock(orgUuid, org);
 }
 
-/** Throws if this org/transaction (or the org budget) is locked. */
+/** Throws if this org/transaction (or the org budget) is locked or completed. */
 export function assertMfaCompleteAllowed(orgUuid: string, transactionId: string): void {
   assertOrgAllowed(orgUuid);
   const entry = readChallenge(orgUuid, transactionId);
   if (!entry) return;
+  if (entry.completed) {
+    throw new ArgumentError(challengeCompletedMessage());
+  }
   if (isActivelyLocked(entry.lockedUntil)) {
     throw new ArgumentError(challengeLockMessage());
   }
   clearExpiredChallengeLock(orgUuid, transactionId, entry);
+}
+
+/** Drop a challenge when no reservations remain and it is idle or completed. */
+function finalizeChallengeIfSettled(orgUuid: string, transactionId: string, entry: ChallengeEntry): void {
+  if (entry.reservations.size > 0) {
+    writeChallenge(orgUuid, transactionId, {
+      ...entry,
+      expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
+    });
+    return;
+  }
+  if (entry.completed || (entry.failures === 0 && !isActivelyLocked(entry.lockedUntil))) {
+    challenges.delete(challengeKey(orgUuid, transactionId));
+    return;
+  }
+  writeChallenge(orgUuid, transactionId, {
+    ...entry,
+    expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
+  });
 }
 
 function newToken(): string {
@@ -399,6 +442,17 @@ export function recordMfaCompleteFailure(reservation: MfaAttemptReservation): vo
     return;
   }
 
+  // Sibling failure after a successful complete: settle the reservation, keep
+  // the terminal marker, and do not reopen challenge failure accounting.
+  if (entry.completed) {
+    finalizeChallengeIfSettled(reservation.orgUuid, reservation.transactionId, {
+      ...entry,
+      completed: true,
+    });
+    if (orgLocked) throw new ArgumentError(orgLockMessage());
+    return;
+  }
+
   const failures = entry.failures + 1;
   const next: ChallengeEntry = {
     failures,
@@ -419,32 +473,37 @@ export function recordMfaCompleteFailure(reservation: MfaAttemptReservation): vo
 }
 
 /**
- * Clear this challenge after a successful complete, only if the reservation
- * still owns a slot. Stale success must not erase a successor's accounting.
+ * Record a successful complete for this reservation. If sibling reservations
+ * remain, keep the challenge with a terminal `completed` marker so a new admit
+ * for the same transaction cannot slip through. Delete only once every
+ * reservation has settled. Stale success must not erase a successor's accounting.
  */
 export function recordMfaCompleteSuccess(reservation: MfaAttemptReservation): void {
   const entry = takeReservation(reservation);
   releaseOrgInFlight(reservation.orgUuid);
   if (!entry) return;
+  if (entry.reservations.size > 0) {
+    writeChallenge(reservation.orgUuid, reservation.transactionId, {
+      failures: 0,
+      reservations: entry.reservations,
+      completed: true,
+      expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
+    });
+    return;
+  }
   challenges.delete(challengeKey(reservation.orgUuid, reservation.transactionId));
 }
 
 /**
  * Release an admitted in-flight slot without counting a failure
  * (e.g. non-PIN vendor errors, DNS, timeouts). Stale tokens are no-ops.
+ * When the challenge is already completed, delete only after the last sibling settles.
  */
 export function releaseMfaCompleteAttempt(reservation: MfaAttemptReservation): void {
   const entry = takeReservation(reservation);
   releaseOrgInFlight(reservation.orgUuid);
   if (!entry) return;
-  if (entry.reservations.size === 0 && entry.failures === 0 && !isActivelyLocked(entry.lockedUntil)) {
-    challenges.delete(challengeKey(reservation.orgUuid, reservation.transactionId));
-    return;
-  }
-  writeChallenge(reservation.orgUuid, reservation.transactionId, {
-    ...entry,
-    expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
-  });
+  finalizeChallengeIfSettled(reservation.orgUuid, reservation.transactionId, entry);
 }
 
 /** Test-only. */
@@ -467,13 +526,14 @@ export function mfaOrgBudgetSizeForTests(): number {
 export function mfaLockoutSnapshotForTests(
   orgUuid: string,
   transactionId: string,
-): { failures: number; inFlight: number; locked: boolean } | undefined {
+): { failures: number; inFlight: number; locked: boolean; completed: boolean } | undefined {
   const entry = challenges.get(challengeKey(orgUuid, transactionId));
   if (!entry) return undefined;
   return {
     failures: entry.failures,
     inFlight: entry.reservations.size,
     locked: isActivelyLocked(entry.lockedUntil),
+    completed: entry.completed === true,
   };
 }
 

@@ -33,6 +33,8 @@ import { logger } from './utils/logger.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 export const MIN_S2S_SECRET_LENGTH = 32;
+/** Bound slow/stuck HTTP requests (matches default TRACELESS_REQUEST_TIMEOUT_MS). */
+export const HTTP_REQUEST_TIMEOUT_MS = 30_000;
 
 /** Gateway credential headers (Node lowercases incoming names). */
 export const ORG_UUID_HEADER = 'x-traceless-org-uuid';
@@ -336,6 +338,9 @@ export async function startHttpServer(config: HttpConfig = resolveHttpConfig()):
       sendJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
     }
   });
+
+  // Explicit bound (Node default is 300s). Closes slowloris-style holds after S2S auth.
+  httpServer.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
 
   await new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => reject(err);

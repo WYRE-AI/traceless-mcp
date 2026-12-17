@@ -4,7 +4,14 @@ import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_BODY_BYTES, resetGatewayLock } from '../config.js';
-import { resolveHttpConfig, s2sSecretProblem, startHttpServer, StartupError, type HttpConfig } from '../http.js';
+import {
+  HTTP_REQUEST_TIMEOUT_MS,
+  resolveHttpConfig,
+  s2sSecretProblem,
+  startHttpServer,
+  StartupError,
+  type HttpConfig,
+} from '../http.js';
 import { __setSignRequestForTests } from '../signing.js';
 import { resetToolsets } from '../tools/index.js';
 import {
@@ -140,6 +147,14 @@ describe('resolveHttpConfig (startup fails closed)', () => {
 });
 
 describe('HTTP /health and /mcp', () => {
+  it('sets an explicit requestTimeout of about 30s', async () => {
+    await listen();
+    const server = servers[servers.length - 1];
+    expect(server).toBeDefined();
+    expect(server!.requestTimeout).toBe(HTTP_REQUEST_TIMEOUT_MS);
+    expect(HTTP_REQUEST_TIMEOUT_MS).toBe(30_000);
+  });
+
   it('serves unauthenticated /health', async () => {
     const port = await listen();
     const res = await fetch(`http://127.0.0.1:${port}/health`);

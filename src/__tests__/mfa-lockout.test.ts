@@ -125,6 +125,29 @@ describe('MFA complete lockout', () => {
     expect(() => admitMfaCompleteAttempt('org-a', 'tx-parallel')).toThrow(/locked/i);
   });
 
+  it('keeps a completed marker while sibling reservations remain, then deletes on full settle', () => {
+    const a = admitMfaCompleteAttempt('org-a', 'tx-sib');
+    const b = admitMfaCompleteAttempt('org-a', 'tx-sib');
+    const c = admitMfaCompleteAttempt('org-a', 'tx-sib');
+    expect(mfaLockoutSnapshotForTests('org-a', 'tx-sib')?.inFlight).toBe(3);
+
+    recordMfaCompleteSuccess(a);
+    const afterSuccess = mfaLockoutSnapshotForTests('org-a', 'tx-sib');
+    expect(afterSuccess?.completed).toBe(true);
+    expect(afterSuccess?.inFlight).toBe(2);
+    expect(() => admitMfaCompleteAttempt('org-a', 'tx-sib')).toThrow(/already succeeded/i);
+    expect(() => assertMfaCompleteAllowed('org-a', 'tx-sib')).toThrow(/already succeeded/i);
+
+    releaseMfaCompleteAttempt(b);
+    expect(mfaLockoutSnapshotForTests('org-a', 'tx-sib')?.completed).toBe(true);
+    expect(mfaLockoutSnapshotForTests('org-a', 'tx-sib')?.inFlight).toBe(1);
+    expect(() => admitMfaCompleteAttempt('org-a', 'tx-sib')).toThrow(/already succeeded/i);
+
+    releaseMfaCompleteAttempt(c);
+    expect(mfaLockoutSnapshotForTests('org-a', 'tx-sib')).toBeUndefined();
+    expect(() => admitMfaCompleteAttempt('org-a', 'tx-sib')).not.toThrow();
+  });
+
   it('never evicts in-flight reservations under a global flood of other orgs', () => {
     for (let i = 0; i < MFA_ORG_MAX_IN_FLIGHT; i += 1) {
       admitMfaCompleteAttempt('org-fill', `inflight-${i}`);
