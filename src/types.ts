@@ -29,3 +29,12 @@ export class TracelessApiError extends Error {
     super(message);
   }
 }
+
+/**
+ * Confirmed wrong-PIN / MFA rejection from Traceless (HTTP 200 success:false,
+ * or an HTTP 400 client error on complete). Counts toward MFA lockout.
+ * Other TracelessApiError values (auth, 5xx, redirect, timeout, DNS) do not.
+ */
+export class MfaPinRejectedError extends TracelessApiError {
+  readonly pinRejection = true as const;
+}

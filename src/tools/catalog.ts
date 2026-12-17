@@ -12,8 +12,16 @@ import {
   releaseMfaCompleteAttempt,
 } from '../mfa-lockout.js';
 import { addRedactionSecret } from '../redaction-scope.js';
-import { ArgumentError, TracelessApiError } from '../types.js';
+import { ArgumentError, MfaPinRejectedError, TracelessApiError } from '../types.js';
 import type { ToolArgs, ToolDef } from './types.js';
+
+/** True when the error is a confirmed wrong-PIN response (counts toward lockout). */
+function isCountablePinRejection(err: unknown): boolean {
+  if (err instanceof MfaPinRejectedError) return true;
+  // Vendor wrong-PIN responses observed as HTTP 400 with a message body.
+  if (err instanceof TracelessApiError && err.status === 400) return true;
+  return false;
+}
 
 const MFA_TYPES = ['email', 'sms', 'ticket', 'duo_push', 'ms_push', 'okta_push'] as const;
 const PASSWORD_TYPES = ['traceless_simple', 'traceless_strong', 'sha256'] as const;
@@ -224,23 +232,24 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
             'message' in result && typeof (result as { message: unknown }).message === 'string'
               ? (result as { message: string }).message
               : 'MFA complete was rejected by Traceless.';
-          throw new TracelessApiError(message);
+          throw new MfaPinRejectedError(message);
         }
         recordMfaCompleteSuccess(reservation);
         return result;
       } catch (err) {
-        if (err instanceof TracelessApiError) {
+        if (isCountablePinRejection(err)) {
           try {
             recordMfaCompleteFailure(reservation);
           } catch (lockErr) {
             if (lockErr instanceof ArgumentError) {
+              const status = err instanceof TracelessApiError ? err.status : undefined;
               // Preserve vendor status when this attempt triggers lockout.
-              throw new TracelessApiError(lockErr.message, err.status);
+              throw new TracelessApiError(lockErr.message, status);
             }
           }
           throw err;
         }
-        // DNS / signing / abort / credential errors: release without counting a failure.
+        // 401/403, 5xx, redirects, timeouts, DNS, signing, credentials: release, do not count.
         releaseMfaCompleteAttempt(reservation);
         throw err;
       }

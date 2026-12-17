@@ -5,15 +5,20 @@ import {
   MFA_LOCKOUT_MAX_ENTRIES,
   MFA_LOCKOUT_TTL_MS,
   MFA_MAX_FAILED_ATTEMPTS,
+  MFA_ORG_BUDGET_MAX_ENTRIES,
+  MFA_ORG_MAX_CHALLENGE_ENTRIES,
   MFA_ORG_MAX_FAILED_ATTEMPTS,
+  MFA_ORG_MAX_IN_FLIGHT,
   mfaLockoutSizeForTests,
   mfaLockoutSnapshotForTests,
+  mfaOrgBudgetSizeForTests,
   mfaOrgBudgetSnapshotForTests,
   recordMfaCompleteFailure,
   recordMfaCompleteSuccess,
   releaseMfaCompleteAttempt,
   resetMfaLockoutForTests,
   seedMfaChallengeFailuresForTests,
+  seedMfaOrgLockForTests,
   type MfaAttemptReservation,
 } from '../mfa-lockout.js';
 import { ArgumentError } from '../types.js';
@@ -96,7 +101,6 @@ describe('MFA complete lockout', () => {
     }
     expect(() => assertMfaCompleteAllowed('org-a', 'tx-keep')).toThrow(/locked/i);
 
-    // Flood with unprotected single-failure entries from other orgs (evictable).
     for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 50; i += 1) {
       seedMfaChallengeFailuresForTests(`org-flood-${i}`, `junk-${i}`, 1);
     }
@@ -112,33 +116,51 @@ describe('MFA complete lockout', () => {
     expect(() => admitMfaCompleteAttempt('org-a', 'tx-parallel')).toThrow(/locked/i);
   });
 
-  it('never evicts in-flight reservations; rejects new admits when the store is full of protected entries', () => {
-    // Fill the store with in-flight reservations (protected from eviction).
-    for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES; i += 1) {
+  it('never evicts in-flight reservations under a global flood of other orgs', () => {
+    for (let i = 0; i < MFA_ORG_MAX_IN_FLIGHT; i += 1) {
       admitMfaCompleteAttempt('org-fill', `inflight-${i}`);
     }
-    expect(mfaLockoutSizeForTests()).toBe(MFA_LOCKOUT_MAX_ENTRIES);
-    expect(() => admitMfaCompleteAttempt('org-fill', 'one-more')).toThrow(/capacity/i);
-    // Original reservations remain.
     expect(mfaLockoutSnapshotForTests('org-fill', 'inflight-0')?.inFlight).toBe(1);
+    // Fill the global store with unrelated unprotected entries; in-flight stay protected.
+    for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 20; i += 1) {
+      seedMfaChallengeFailuresForTests(`org-other-${i}`, `junk-${i}`, 1);
+    }
+    expect(mfaLockoutSnapshotForTests('org-fill', 'inflight-0')?.inFlight).toBe(1);
+    expect(() => admitMfaCompleteAttempt('org-fill', 'one-more')).toThrow(/organization|concurrent/i);
+  });
+
+  it('caps challenge entries per org at 32 so one tenant cannot fill the global store', () => {
+    for (let i = 0; i < MFA_ORG_MAX_CHALLENGE_ENTRIES; i += 1) {
+      seedMfaChallengeFailuresForTests('org-cap32', `tx-${i}`, 1);
+    }
+    expect(() => admitMfaCompleteAttempt('org-cap32', 'tx-overflow')).toThrow(/concurrent|organization/i);
+    // Other orgs remain unaffected.
+    expect(() => admitMfaCompleteAttempt('org-other', 'tx-1')).not.toThrow();
+  });
+
+  it('counts org in-flight against the org failure budget at admission', () => {
+    // Leave room for 1 failure then fill remaining org budget with in-flight.
+    failAttempt('org-budget-inflight', 'seed');
+    const remaining = MFA_ORG_MAX_FAILED_ATTEMPTS - 1;
+    for (let i = 0; i < remaining; i += 1) {
+      admitMfaCompleteAttempt('org-budget-inflight', `open-${i}`);
+    }
+    expect(mfaOrgBudgetSnapshotForTests('org-budget-inflight')?.inFlight).toBe(remaining);
+    expect(() => admitMfaCompleteAttempt('org-budget-inflight', 'blocked')).toThrow(/organization/i);
   });
 
   it('org failed-attempt budget survives challenge-entry eviction floods', () => {
-    // Four failures on the real challenge (below the per-challenge lock).
     for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS - 1; i += 1) {
       failAttempt('org-budget', 'tx-real');
     }
     expect(mfaLockoutSnapshotForTests('org-budget', 'tx-real')?.failures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
     expect(mfaOrgBudgetSnapshotForTests('org-budget')?.failures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
 
-    // Evict the challenge entry with unrelated unprotected traffic.
     for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 10; i += 1) {
       seedMfaChallengeFailuresForTests(`org-evict-${i}`, `junk-${i}`, 1);
     }
-    // Challenge entry may be gone, but org budget must retain the four failures.
     expect(mfaOrgBudgetSnapshotForTests('org-budget')?.failures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
 
-    // Continue failing on fresh transaction ids until the org budget locks.
     const remaining = MFA_ORG_MAX_FAILED_ATTEMPTS - (MFA_MAX_FAILED_ATTEMPTS - 1);
     for (let i = 0; i < remaining; i += 1) {
       try {
@@ -153,7 +175,6 @@ describe('MFA complete lockout', () => {
     expect(org!.failures).toBeGreaterThanOrEqual(MFA_ORG_MAX_FAILED_ATTEMPTS);
     expect(org!.locked).toBe(true);
     expect(() => admitMfaCompleteAttempt('org-budget', 'tx-real')).toThrow(/organization/i);
-    // Other orgs are unaffected.
     expect(() => admitMfaCompleteAttempt('org-other', 'tx-1')).not.toThrow();
   });
 
@@ -162,34 +183,36 @@ describe('MFA complete lockout', () => {
       seedMfaChallengeFailuresForTests('org-cap', `locked-${i}`, MFA_MAX_FAILED_ATTEMPTS);
     }
     expect(mfaLockoutSizeForTests()).toBe(MFA_LOCKOUT_MAX_ENTRIES);
-    expect(() => admitMfaCompleteAttempt('org-cap', 'new-tx')).toThrow(/capacity/i);
-    expect(mfaLockoutSizeForTests()).toBe(MFA_LOCKOUT_MAX_ENTRIES);
+    expect(() => admitMfaCompleteAttempt('org-cap', 'new-tx')).toThrow(/capacity|concurrent|organization/i);
+  });
+
+  it('reserves org-budget capacity at admit so saturated org map cannot drop a PIN failure', () => {
+    for (let i = 0; i < MFA_ORG_BUDGET_MAX_ENTRIES; i += 1) {
+      seedMfaOrgLockForTests(`locked-org-${i}`);
+    }
+    expect(mfaOrgBudgetSizeForTests()).toBe(MFA_ORG_BUDGET_MAX_ENTRIES);
+    // New org cannot admit — capacity reserved/checked before vendor.
+    expect(() => admitMfaCompleteAttempt('fresh-org', 'tx-1')).toThrow(/capacity/i);
   });
 
   it('late settlement of a stale reservation does not debit a successor challenge', () => {
     const stale = admitMfaCompleteAttempt('org-a', 'tx-succession');
-    // Simulate eviction + successor by deleting and re-admitting under the same key.
     resetMfaLockoutForTests();
     const successor = admitMfaCompleteAttempt('org-a', 'tx-succession');
     expect(mfaLockoutSnapshotForTests('org-a', 'tx-succession')?.inFlight).toBe(1);
 
-    // Stale failure: must not consume the successor's in-flight slot or add challenge failures.
     recordMfaCompleteFailure(stale);
     const afterStaleFail = mfaLockoutSnapshotForTests('org-a', 'tx-succession');
     expect(afterStaleFail?.inFlight).toBe(1);
     expect(afterStaleFail?.failures).toBe(0);
-    // Org budget still counts the real vendor failure behind the stale reservation.
     expect(mfaOrgBudgetSnapshotForTests('org-a')?.failures).toBe(1);
 
-    // Stale success must not erase the successor.
     recordMfaCompleteSuccess(stale);
     expect(mfaLockoutSnapshotForTests('org-a', 'tx-succession')?.inFlight).toBe(1);
 
-    // Stale release must not debit the successor.
     releaseMfaCompleteAttempt(stale);
     expect(mfaLockoutSnapshotForTests('org-a', 'tx-succession')?.inFlight).toBe(1);
 
-    // Successor settles cleanly.
     recordMfaCompleteSuccess(successor);
     expect(mfaLockoutSnapshotForTests('org-a', 'tx-succession')).toBeUndefined();
   });
@@ -198,8 +221,6 @@ describe('MFA complete lockout', () => {
     vi.useFakeTimers();
     const stale: MfaAttemptReservation = admitMfaCompleteAttempt('org-a', 'tx-exp');
     vi.advanceTimersByTime(MFA_LOCKOUT_TTL_MS + 1);
-    // Entry expired with an unfinished reservation — protected until settled or TTL with protection rules.
-    // Force clear via reset simulation of lost entry:
     resetMfaLockoutForTests();
     const next = admitMfaCompleteAttempt('org-a', 'tx-exp');
     releaseMfaCompleteAttempt(stale);

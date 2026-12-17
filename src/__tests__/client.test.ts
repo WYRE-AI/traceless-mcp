@@ -5,6 +5,7 @@ import {
   encodePathSegment,
   mfaPoll,
   passwordGenerate,
+  runWithAbortSignal,
   runWithCredentials,
   tracelessRequest,
 } from '../client.js';
@@ -64,6 +65,31 @@ describe('tracelessRequest DNS timeout', () => {
       ),
     ).rejects.toBeInstanceOf(TracelessApiError);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('observes DNS rejection when the abort signal is already aborted', async () => {
+    resetPublicAddressCache();
+    let rejectDns!: (err: Error) => void;
+    vi.spyOn(dnsPromises, 'lookup').mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDns = reject;
+        }) as Promise<never>,
+    );
+    const controller = new AbortController();
+    controller.abort();
+
+    const pending = runWithCredentials(
+      { ...FAKE_CREDS, apiBase: 'https://already-aborted.example' },
+      () =>
+        runWithAbortSignal(controller.signal, () =>
+          tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1` }),
+        ),
+    );
+    await expect(pending).rejects.toBeInstanceOf(TracelessApiError);
+    // Late DNS rejection must be observed (no unhandled rejection / process crash).
+    rejectDns(new Error('late DNS failure'));
+    await new Promise((r) => setImmediate(r));
   });
 });
 

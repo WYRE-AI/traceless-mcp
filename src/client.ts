@@ -124,6 +124,8 @@ async function readBody(res: Response): Promise<string> {
 /** Race a promise against an AbortSignal so DNS validation shares the request timeout. */
 async function withAbortSignal<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   if (signal.aborted) {
+    // Observe work so a late DNS/validation rejection cannot become unhandled.
+    work.catch(() => undefined);
     throw new TracelessApiError('The Traceless API request timed out or was unreachable.');
   }
   return new Promise<T>((resolve, reject) => {

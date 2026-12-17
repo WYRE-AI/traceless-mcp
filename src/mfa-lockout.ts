@@ -2,9 +2,13 @@
  * In-memory MFA complete failed-attempt lockout.
  *
  * - Per challenge (org + transaction_id, both lower-cased): 5 failures / 15 min.
- * - Per org budget (independent of challenge entries): 20 failures / 15 min.
+ * - Per org budget (independent of challenge entries): 20 failures / 15 min,
+ *   with in-flight attempts counted against that budget at admission.
+ * - Per org: at most 32 challenge entries and 32 in-flight reservations.
  * - Admissions return a reservation token; settlement is token-bound so late
  *   release/failure/success cannot debit a successor after eviction or expiry.
+ * - Org-budget capacity is reserved at admit so settlement cannot lose a failure
+ *   when the org map is saturated with locked entries.
  * - Store is hard-capped and fails closed (never grows past the max).
  * - Active locks and in-flight reservations are never evicted.
  *
@@ -16,6 +20,13 @@ import { ArgumentError } from './types.js';
 
 export const MFA_MAX_FAILED_ATTEMPTS = 5;
 export const MFA_ORG_MAX_FAILED_ATTEMPTS = 20;
+/** Max concurrent challenge entries attributed to one org (cross-tenant DoS bound). */
+export const MFA_ORG_MAX_CHALLENGE_ENTRIES = 32;
+/**
+ * Max concurrent in-flight MFA completes attributed to one org.
+ * Kept aligned with the org failure budget so outstanding work cannot exceed it.
+ */
+export const MFA_ORG_MAX_IN_FLIGHT = MFA_ORG_MAX_FAILED_ATTEMPTS;
 export const MFA_LOCKOUT_TTL_MS = 15 * 60_000;
 export const MFA_LOCKOUT_MAX_ENTRIES = 1024;
 export const MFA_ORG_BUDGET_MAX_ENTRIES = 1024;
@@ -37,6 +48,8 @@ interface ChallengeEntry {
 
 interface OrgBudgetEntry {
   failures: number;
+  /** Org-wide in-flight admissions (counts against the org failure budget). */
+  inFlight: number;
   lockedUntil?: number;
   expiresAt: number;
 }
@@ -61,25 +74,21 @@ function challengeProtected(entry: ChallengeEntry, now = Date.now()): boolean {
 }
 
 function orgProtected(entry: OrgBudgetEntry, now = Date.now()): boolean {
-  return isActivelyLocked(entry.lockedUntil, now);
+  return isActivelyLocked(entry.lockedUntil, now) || entry.inFlight > 0;
 }
 
 function purgeExpiredChallenge(k: string, entry: ChallengeEntry, now = Date.now()): ChallengeEntry | undefined {
   if (now < entry.expiresAt) return entry;
-  // TTL elapsed: drop the entry (including abandoned in-flight reservations).
-  // Late settlement becomes a harmless stale no-op. Active locks refresh expiresAt
-  // when set, so they are not purged here while lockedUntil is still in the future.
   if (isActivelyLocked(entry.lockedUntil, now)) return entry;
   challenges.delete(k);
   return undefined;
 }
 
 function purgeExpiredOrg(k: string, entry: OrgBudgetEntry, now = Date.now()): OrgBudgetEntry | undefined {
-  if (now >= entry.expiresAt && !orgProtected(entry, now)) {
-    orgBudgets.delete(k);
-    return undefined;
-  }
-  return entry;
+  if (now < entry.expiresAt) return entry;
+  if (orgProtected(entry, now)) return entry;
+  orgBudgets.delete(k);
+  return undefined;
 }
 
 function readChallenge(orgUuid: string, transactionId: string): ChallengeEntry | undefined {
@@ -88,7 +97,6 @@ function readChallenge(orgUuid: string, transactionId: string): ChallengeEntry |
   if (!entry) return undefined;
   const kept = purgeExpiredChallenge(k, entry);
   if (!kept) return undefined;
-  // Refresh LRU order among non-protected traffic.
   if (!challengeProtected(kept)) {
     challenges.delete(k);
     challenges.set(k, kept);
@@ -121,10 +129,10 @@ function orgLockMessage(): string {
   return 'MFA complete is locked for this organization after too many failed PIN attempts. Retry later.';
 }
 
-/**
- * Evict oldest unprotected challenge entries only.
- * Returns false when the store is full and nothing safe can be removed (fail closed).
- */
+function orgCapMessage(): string {
+  return 'MFA complete is temporarily unavailable for this organization: too many concurrent challenges or in-flight attempts. Retry later.';
+}
+
 function ensureChallengeCapacity(): boolean {
   while (challenges.size >= MFA_LOCKOUT_MAX_ENTRIES) {
     const now = Date.now();
@@ -140,7 +148,6 @@ function ensureChallengeCapacity(): boolean {
   return true;
 }
 
-/** Evict oldest unprotected org budget entries. Fail closed when all are locked. */
 function ensureOrgBudgetCapacity(): boolean {
   while (orgBudgets.size >= MFA_ORG_BUDGET_MAX_ENTRIES) {
     const now = Date.now();
@@ -181,9 +188,21 @@ function clearExpiredChallengeLock(orgUuid: string, transactionId: string, entry
 }
 
 function clearExpiredOrgLock(orgUuid: string, entry: OrgBudgetEntry): void {
-  if (entry.lockedUntil !== undefined && !isActivelyLocked(entry.lockedUntil)) {
+  if (entry.lockedUntil !== undefined && !isActivelyLocked(entry.lockedUntil) && entry.inFlight === 0) {
     orgBudgets.delete(orgKey(orgUuid));
   }
+}
+
+function countOrgChallengeEntries(orgUuid: string): number {
+  const prefix = `${orgKey(orgUuid)}\0`;
+  let count = 0;
+  const now = Date.now();
+  for (const [k, entry] of challenges) {
+    if (!k.startsWith(prefix)) continue;
+    if (!purgeExpiredChallenge(k, entry, now)) continue;
+    count += 1;
+  }
+  return count;
 }
 
 function assertOrgAllowed(orgUuid: string): void {
@@ -211,12 +230,45 @@ function newToken(): string {
 }
 
 /**
+ * Ensure an org-budget slot exists before the vendor call so failure settlement
+ * cannot throw on capacity after consuming the challenge reservation.
+ */
+function reserveOrgBudgetSlot(orgUuid: string): OrgBudgetEntry {
+  const existing = readOrgBudget(orgUuid);
+  if (existing) {
+    if (isActivelyLocked(existing.lockedUntil)) {
+      throw new ArgumentError(orgLockMessage());
+    }
+    return existing;
+  }
+  const k = orgKey(orgUuid);
+  if (orgBudgets.size >= MFA_ORG_BUDGET_MAX_ENTRIES && !ensureOrgBudgetCapacity()) {
+    throw new ArgumentError(capacityMessage());
+  }
+  const fresh: OrgBudgetEntry = {
+    failures: 0,
+    inFlight: 0,
+    expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
+  };
+  orgBudgets.set(k, fresh);
+  return fresh;
+}
+
+/**
  * Synchronously reserve one attempt slot before the vendor call.
- * Counts in-flight reservations against the challenge cap so parallel calls
- * cannot exceed it. Returns a token that must be used for settlement.
+ * Counts in-flight reservations against both the challenge cap and the org
+ * budget so parallel calls cannot exceed either limit.
  */
 export function admitMfaCompleteAttempt(orgUuid: string, transactionId: string): MfaAttemptReservation {
   assertMfaCompleteAllowed(orgUuid, transactionId);
+
+  const org = reserveOrgBudgetSlot(orgUuid);
+  if (org.failures + org.inFlight >= MFA_ORG_MAX_FAILED_ATTEMPTS) {
+    throw new ArgumentError(orgLockMessage());
+  }
+  if (org.inFlight >= MFA_ORG_MAX_IN_FLIGHT) {
+    throw new ArgumentError(orgCapMessage());
+  }
 
   const existing = readChallenge(orgUuid, transactionId);
   const failures = existing?.failures ?? 0;
@@ -225,11 +277,15 @@ export function admitMfaCompleteAttempt(orgUuid: string, transactionId: string):
     throw new ArgumentError(challengeLockMessage());
   }
 
-  // Fail closed before inserting when the store is saturated with protected entries.
   const k = challengeKey(orgUuid, transactionId);
   const replacing = challenges.has(k);
-  if (!replacing && challenges.size >= MFA_LOCKOUT_MAX_ENTRIES && !ensureChallengeCapacity()) {
-    throw new ArgumentError(capacityMessage());
+  if (!replacing) {
+    if (countOrgChallengeEntries(orgUuid) >= MFA_ORG_MAX_CHALLENGE_ENTRIES) {
+      throw new ArgumentError(orgCapMessage());
+    }
+    if (challenges.size >= MFA_LOCKOUT_MAX_ENTRIES && !ensureChallengeCapacity()) {
+      throw new ArgumentError(capacityMessage());
+    }
   }
 
   const token = newToken();
@@ -239,6 +295,13 @@ export function admitMfaCompleteAttempt(orgUuid: string, transactionId: string):
     failures,
     reservations,
     lockedUntil: existing?.lockedUntil,
+    expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
+  });
+
+  // Org in-flight reserved with the challenge slot — settlement always finds the org entry.
+  writeOrgBudget(orgUuid, {
+    ...org,
+    inFlight: org.inFlight + 1,
     expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
   });
 
@@ -252,47 +315,52 @@ export function admitMfaCompleteAttempt(orgUuid: string, transactionId: string):
 function takeReservation(reservation: MfaAttemptReservation): ChallengeEntry | undefined {
   const entry = readChallenge(reservation.orgUuid, reservation.transactionId);
   if (!entry || !entry.reservations.has(reservation.token)) {
-    // Stale: entry was evicted/expired/replaced, or already settled. Harmless no-op.
     return undefined;
   }
   entry.reservations.delete(reservation.token);
   return entry;
 }
 
-/** Count one org-level failure. Returns whether the org is now locked. May throw on store capacity. */
-function bumpOrgFailure(orgUuid: string): boolean {
-  const existing = readOrgBudget(orgUuid);
-  if (existing && isActivelyLocked(existing.lockedUntil)) {
-    // Already locked; refresh expiry but do not grow past the window.
-    writeOrgBudget(orgUuid, {
-      ...existing,
-      expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
-    });
-    return true;
-  }
-
-  const failures = (existing?.failures ?? 0) + 1;
-  const entry: OrgBudgetEntry = {
-    failures,
+function releaseOrgInFlight(orgUuid: string): OrgBudgetEntry | undefined {
+  const org = readOrgBudget(orgUuid);
+  if (!org) return undefined;
+  const inFlight = Math.max(0, org.inFlight - 1);
+  const next: OrgBudgetEntry = {
+    ...org,
+    inFlight,
     expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
   };
-  if (failures >= MFA_ORG_MAX_FAILED_ATTEMPTS) {
-    entry.lockedUntil = Date.now() + MFA_LOCKOUT_TTL_MS;
+  if (inFlight === 0 && next.failures === 0 && !isActivelyLocked(next.lockedUntil)) {
+    orgBudgets.delete(orgKey(orgUuid));
+    return undefined;
   }
-  writeOrgBudget(orgUuid, entry);
-  return entry.lockedUntil !== undefined;
+  writeOrgBudget(orgUuid, next);
+  return next;
 }
 
 /**
- * Record a failed complete (wrong PIN / upstream rejection).
- * Releases the reservation token when it still matches; always counts toward
- * the independent per-org budget. Stale tokens do not touch successor state.
+ * Record a confirmed wrong-PIN complete.
+ * Releases the reservation token when it still matches; counts toward the
+ * independent per-org budget. Stale tokens do not touch successor challenge state.
  */
 export function recordMfaCompleteFailure(reservation: MfaAttemptReservation): void {
   const entry = takeReservation(reservation);
+  const org = releaseOrgInFlight(reservation.orgUuid) ?? readOrgBudget(reservation.orgUuid);
 
-  // Org budget is independent of challenge-entry lifetime / eviction.
-  const orgLocked = bumpOrgFailure(reservation.orgUuid);
+  // Org budget entry was reserved at admit; bump failures without a capacity surprise.
+  const baseFailures = org?.failures ?? 0;
+  const failuresOrg = baseFailures + 1;
+  const orgNext: OrgBudgetEntry = {
+    failures: failuresOrg,
+    inFlight: org?.inFlight ?? 0,
+    expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
+    ...(org?.lockedUntil && isActivelyLocked(org.lockedUntil) ? { lockedUntil: org.lockedUntil } : {}),
+  };
+  if (failuresOrg >= MFA_ORG_MAX_FAILED_ATTEMPTS) {
+    orgNext.lockedUntil = Date.now() + MFA_LOCKOUT_TTL_MS;
+  }
+  writeOrgBudget(reservation.orgUuid, orgNext);
+  const orgLocked = orgNext.lockedUntil !== undefined && isActivelyLocked(orgNext.lockedUntil);
 
   if (!entry) {
     if (orgLocked) throw new ArgumentError(orgLockMessage());
@@ -324,17 +392,18 @@ export function recordMfaCompleteFailure(reservation: MfaAttemptReservation): vo
  */
 export function recordMfaCompleteSuccess(reservation: MfaAttemptReservation): void {
   const entry = takeReservation(reservation);
+  releaseOrgInFlight(reservation.orgUuid);
   if (!entry) return;
-  // Challenge completed — drop the entry; sibling tokens become stale no-ops.
   challenges.delete(challengeKey(reservation.orgUuid, reservation.transactionId));
 }
 
 /**
  * Release an admitted in-flight slot without counting a failure
- * (e.g. unexpected non-vendor error after admit). Stale tokens are no-ops.
+ * (e.g. non-PIN vendor errors, DNS, timeouts). Stale tokens are no-ops.
  */
 export function releaseMfaCompleteAttempt(reservation: MfaAttemptReservation): void {
   const entry = takeReservation(reservation);
+  releaseOrgInFlight(reservation.orgUuid);
   if (!entry) return;
   if (entry.reservations.size === 0 && entry.failures === 0 && !isActivelyLocked(entry.lockedUntil)) {
     challenges.delete(challengeKey(reservation.orgUuid, reservation.transactionId));
@@ -379,11 +448,12 @@ export function mfaLockoutSnapshotForTests(
 /** Test-only: inspect org budget. */
 export function mfaOrgBudgetSnapshotForTests(
   orgUuid: string,
-): { failures: number; locked: boolean } | undefined {
+): { failures: number; inFlight: number; locked: boolean } | undefined {
   const entry = orgBudgets.get(orgKey(orgUuid));
   if (!entry) return undefined;
   return {
     failures: entry.failures,
+    inFlight: entry.inFlight,
     locked: isActivelyLocked(entry.lockedUntil),
   };
 }
@@ -404,5 +474,15 @@ export function seedMfaChallengeFailuresForTests(
     ...(failures >= MFA_MAX_FAILED_ATTEMPTS
       ? { lockedUntil: Date.now() + MFA_LOCKOUT_TTL_MS }
       : {}),
+  });
+}
+
+/** Test-only: seed a locked org-budget entry (no in-flight). */
+export function seedMfaOrgLockForTests(orgUuid: string, failures = MFA_ORG_MAX_FAILED_ATTEMPTS): void {
+  writeOrgBudget(orgUuid, {
+    failures,
+    inFlight: 0,
+    lockedUntil: Date.now() + MFA_LOCKOUT_TTL_MS,
+    expiresAt: Date.now() + MFA_LOCKOUT_TTL_MS,
   });
 }
