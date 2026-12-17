@@ -29,7 +29,7 @@ Jev (TypeSafe `jev-latest`, 2026-12-16) classified every tool as `admin` (poll c
 - `X-Traceless-Api-Base`
 - `X-Gateway-S2S` (HMAC over `CONDUIT_S2S_SECRET`; fails closed on empty/placeholder secrets)
 
-**Request signing** is isolated in `src/signing.ts` and is **unimplemented**: public docs do not publish the HMAC algorithm. Upstream calls fail with a clear error until that blocker is resolved. Do not invent a signing scheme.
+**Request signing** is isolated in `src/signing.ts` and is a **no-op** for this connector. Traceless API v1.3 documents signature validation only on `POST /api/v1/flag_secrets` (noted as not currently active); the MFA / Trace / password routes this sidecar calls do not require `signRequest`.
 
 ## Endpoints
 
@@ -62,8 +62,7 @@ See `.env.example`. Never commit real secrets; never log `CONDUIT_S2S_SECRET` or
 
 ## Blockers
 
-1. Traceless request-signing algorithm not published.
-2. Production API host unconfirmed (`dev.traceless.io` NXDOMAIN).
-3. No container image published yet (this PR is draft scaffold only).
+1. Production API host unconfirmed (`dev.traceless.io` NXDOMAIN).
+2. No container image published yet (this PR is draft scaffold only).
 
 Layout follows `WYRE-AI/gorelo-mcp` / `WYRE-AI/foundu-mcp`.

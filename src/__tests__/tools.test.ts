@@ -88,18 +88,7 @@ describe('tool catalog', () => {
 });
 
 describe('tool dispatch against mocked upstream', () => {
-  it('surfaces the signing blocker clearly when signing is unimplemented', async () => {
-    const toolset = buildToolset(parseToolTiers(undefined));
-    const res = await runWithCredentials(FAKE_CREDS, () =>
-      toolset.dispatch('traceless_mfa_poll', { transaction_id: 'tx1' }),
-    );
-    expect(res.isError).toBe(true);
-    expect(textOf(res)).toMatch(/signing is not implemented/i);
-    expect(textOf(res)).not.toContain(FAKE_SIGNING_SECRET);
-  });
-
-  it('polls MFA when signing is stubbed', async () => {
-    __setSignRequestForTests(() => ({}));
+  it('polls MFA with default no-op signing (v1.3 does not require signatures on MFA routes)', async () => {
     mockUpstream([
       always((call) => {
         expect(call.method).toBe('GET');
@@ -112,6 +101,7 @@ describe('tool dispatch against mocked upstream', () => {
       toolset.dispatch('traceless_mfa_poll', { transaction_id: 'tx-1' }),
     );
     expect(res.isError).toBeFalsy();
+    expect(textOf(res)).not.toContain(FAKE_SIGNING_SECRET);
     expect(textOf(res)).toContain('COMPLETE');
   });
 

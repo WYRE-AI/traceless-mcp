@@ -1,7 +1,7 @@
 /**
  * The only path to the Traceless API.
  * - HTTPS origin comes from required credentials (TRACELESS_API_BASE / header); no default host.
- * - Request signing is isolated in signing.ts and currently unimplemented.
+ * - Request signing is isolated in signing.ts (no-op for routes this sidecar calls).
  * - redirect: "manual"; every 3xx is an error.
  * - Paths are fixed templates under /api/v1; dynamic segments are validated + encoded.
  */

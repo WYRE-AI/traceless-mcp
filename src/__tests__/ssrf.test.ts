@@ -25,6 +25,7 @@ import {
   vettedAddressCacheSize,
 } from '../ssrf.js';
 import {
+  heldPinHostnamesForTests,
   heldPinMapSizeForTests,
   orgHeldPinCountForTests,
   vettedAddressHoldCountForTests,
@@ -330,6 +331,47 @@ describe('SSRF protection', () => {
     await expect(validatePublicApiBase('https://after-held-full.example')).resolves.toBe(
       'https://after-held-full.example',
     );
+
+    for (const h of holds) releasePublicApiBasePin(h);
+  });
+
+  it('full held-pin map overflow leaves size and keys unchanged (no empty-list leak)', async () => {
+    vi.spyOn(dnsPromises, 'lookup').mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+
+    const holds: PinHold[] = [];
+    const orgsNeeded = Math.ceil(MAX_HELD_PIN_ENTRIES / MAX_ORG_HELD_PINS);
+    let hostIndex = 0;
+    for (let o = 0; o < orgsNeeded; o += 1) {
+      const org = `00000000-0000-4000-8000-${String(o).padStart(12, '0')}`;
+      for (let i = 0; i < MAX_ORG_HELD_PINS && hostIndex < MAX_HELD_PIN_ENTRIES; i += 1) {
+        const host = `held-cap-${hostIndex}.example`;
+        hostIndex += 1;
+        await validatePublicApiBase(`https://${host}`);
+        holds.push(holdPublicApiBasePin(`https://${host}`, org));
+      }
+    }
+    expect(heldPinMapSizeForTests()).toBe(MAX_HELD_PIN_ENTRIES);
+    const keysBefore = heldPinHostnamesForTests();
+    expect(keysBefore).toHaveLength(MAX_HELD_PIN_ENTRIES);
+    expect(keysBefore).not.toContain('held-cap-overflow.example');
+
+    // Fresh cache entry for a new hostname, then hold must fail without mutating the map.
+    await validatePublicApiBase('https://held-cap-overflow.example');
+    const overflowOrg = `00000000-0000-4000-8000-${String(orgsNeeded).padStart(12, '0')}`;
+    let capped: unknown;
+    try {
+      holdPublicApiBasePin('https://held-cap-overflow.example', overflowOrg);
+    } catch (err) {
+      capped = err;
+    }
+    expect(capped).toBeInstanceOf(TracelessApiError);
+    expect((capped as TracelessApiError).preDispatch).toBe(true);
+    expect((capped as Error).message).toMatch(/pin hold map is at capacity/i);
+
+    expect(heldPinMapSizeForTests()).toBe(MAX_HELD_PIN_ENTRIES);
+    expect(heldPinHostnamesForTests()).toEqual(keysBefore);
+    expect(heldPinHostnamesForTests()).not.toContain('held-cap-overflow.example');
+    expect(orgHeldPinCountForTests(overflowOrg)).toBe(0);
 
     for (const h of holds) releasePublicApiBasePin(h);
   });

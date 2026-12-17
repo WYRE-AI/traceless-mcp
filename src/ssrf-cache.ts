@@ -171,17 +171,15 @@ export function holdVettedAddress(hostname: string, orgUuid: string): PinHold {
     throw pinMissingError(hostname);
   }
 
-  let gens = heldPins.get(hostname);
-  if (!gens) {
-    gens = [];
-    heldPins.set(hostname, gens);
-  }
+  const existingGens = heldPins.get(hostname);
 
   // Join only a still-fresh generation with the same vetted address set.
-  let gen = gens.find(
+  let gen = existingGens?.find(
     (g) => g.expiresAt > Date.now() && addressesEqual(g.addresses, cached.addresses),
   );
   if (!gen) {
+    // Capacity check before inserting anything — a full-map failure must leave
+    // heldPins unchanged (no empty hostname placeholder).
     if (heldGenerationCount() >= MAX_HELD_PIN_ENTRIES) {
       throw heldMapFullError();
     }
@@ -191,7 +189,8 @@ export function holdVettedAddress(hostname: string, orgUuid: string): PinHold {
       expiresAt: cached.expiresAt,
       holds: 0,
     };
-    gens.push(gen);
+    if (existingGens) existingGens.push(gen);
+    else heldPins.set(hostname, [gen]);
   }
 
   gen.holds += 1;
@@ -240,6 +239,11 @@ export function orgHeldPinCountForTests(orgUuid: string): number {
 /** Test-only: distinct held generations currently tracked. */
 export function heldPinMapSizeForTests(): number {
   return heldGenerationCount();
+}
+
+/** Test-only: hostname keys currently present in the held-pin map (sorted). */
+export function heldPinHostnamesForTests(): string[] {
+  return [...heldPins.keys()].sort();
 }
 
 export function resetVettedAddressCache(): void {

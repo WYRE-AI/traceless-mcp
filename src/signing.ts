@@ -1,13 +1,15 @@
 /**
- * Traceless API request signing — intentionally isolated.
+ * Traceless API request signing.
  *
- * Public sources (OpenAPI PDF v1.3, Rewst, Rallied) document Organization UUID
- * + API Signing Secret credentials and note "internal signature validation" on
- * at least one route, but do **not** publish the HMAC canonical string, header
- * names, or securitySchemes. This module must not invent an algorithm.
+ * Traceless API v1.3 (OpenAPI / assets.traceless.io PDF) documents request
+ * signature validation only on `POST /api/v1/flag_secrets`, with the note that
+ * the route is "Not currently active after shifting to an ML worker queue."
+ * The endpoints this sidecar calls (`/api/v1/mfa/...`, `/api/v1/trace/...`,
+ * `/api/v1/password/...`) do not document a signing scheme, HMAC canonical
+ * string, signature headers, or OpenAPI `securitySchemes`.
  *
- * Until OpenAPI securitySchemes is readable or an in-lab account establishes
- * the algorithm, every call throws SigningNotConfiguredError.
+ * Therefore `signRequest` is intentionally a no-op for this connector: it does
+ * not invent an algorithm for routes that do not require one.
  */
 
 export interface SignRequestInput {
@@ -22,9 +24,14 @@ export interface SignRequestInput {
 /** Headers to merge onto the upstream request after signing. */
 export type SignedHeaders = Record<string, string>;
 
+/**
+ * @deprecated Retained for error-classifier compatibility. Published v1.3 docs
+ * do not require signing on the endpoints this sidecar calls, so the default
+ * implementation no longer throws.
+ */
 export class SigningNotConfiguredError extends Error {
   constructor(
-    message = 'Traceless request signing is not implemented: public docs do not publish the HMAC canonical string or signature header names. Upstream calls cannot be signed until OpenAPI securitySchemes (or an in-lab account) establishes the algorithm. See WYREAI-1798 blockers.',
+    message = 'Traceless request signing is not configured for this connector.',
   ) {
     super(message);
     this.name = 'SigningNotConfiguredError';
@@ -33,23 +40,22 @@ export class SigningNotConfiguredError extends Error {
 
 type SignImpl = (input: SignRequestInput) => SignedHeaders;
 
-const unimplemented: SignImpl = () => {
-  throw new SigningNotConfiguredError();
-};
+/** Default: no signature headers (v1.3 docs do not require them for our routes). */
+const noopSign: SignImpl = (_input) => ({});
 
-let impl: SignImpl = unimplemented;
+let impl: SignImpl = noopSign;
 
 /**
- * Sign an outbound Traceless API request.
+ * Produce any signature headers for an outbound Traceless API request.
  *
- * @throws {SigningNotConfiguredError} until a verified algorithm is wired here
- *   (or a test override is installed via `__setSignRequestForTests`).
+ * Default implementation returns `{}` — see module docs for the v1.3 scope.
+ * Tests may install an override via `__setSignRequestForTests`.
  */
 export function signRequest(input: SignRequestInput): SignedHeaders {
   return impl(input);
 }
 
-/** Test-only: replace the signing implementation. Pass null to restore the unimplemented default. */
+/** Test-only: replace the signing implementation. Pass null to restore the no-op default. */
 export function __setSignRequestForTests(next: SignImpl | null): void {
-  impl = next ?? unimplemented;
+  impl = next ?? noopSign;
 }

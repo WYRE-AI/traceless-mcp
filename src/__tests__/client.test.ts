@@ -9,7 +9,7 @@ import {
   runWithCredentials,
   tracelessRequest,
 } from '../client.js';
-import { __setSignRequestForTests, SigningNotConfiguredError } from '../signing.js';
+import { __setSignRequestForTests } from '../signing.js';
 import { inFlightDnsLookupCountForTests, isLocalPinRefusal, resetPublicAddressCache } from '../ssrf.js';
 import { ArgumentError, TracelessApiError } from '../types.js';
 import { FAKE_API_BASE, FAKE_CREDS, FAKE_ORG_UUID, jsonResponse, mockUpstream } from './helpers.js';
@@ -32,15 +32,19 @@ describe('buildUrl / path encoding', () => {
   });
 });
 
-describe('tracelessRequest signing gate', () => {
-  it('fails closed with SigningNotConfiguredError before fetch when signing is unimplemented', async () => {
-    const { fetchMock } = mockUpstream();
-    await expect(
-      runWithCredentials(FAKE_CREDS, () =>
-        tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1` }),
-      ),
-    ).rejects.toBeInstanceOf(SigningNotConfiguredError);
-    expect(fetchMock).not.toHaveBeenCalled();
+describe('tracelessRequest signing', () => {
+  it('reaches fetch with default no-op signing (v1.3 does not require signatures on MFA routes)', async () => {
+    vi.spyOn(dnsPromises, 'lookup').mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+    const { calls, fetchMock } = mockUpstream([
+      () => jsonResponse({ success: true, status: 'ok', message: 'pending', mfa_status: 'PENDING' }),
+    ]);
+    await runWithCredentials(
+      { ...FAKE_CREDS, apiBase: 'https://sign-noop.example' },
+      () => tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1` }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(calls[0].url.hostname).toBe('sign-noop.example');
+    expect(calls[0].headers['x-test-signature']).toBeUndefined();
   });
 });
 
