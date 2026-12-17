@@ -10,25 +10,23 @@ import { isIP, type LookupFunction } from 'node:net';
 import { Agent, fetch as undiciFetch } from 'undici';
 import Address from 'ipaddr.js';
 import { validateApiBase } from './credentials.js';
+import {
+  MAX_VETTED_CACHE_ENTRIES,
+  readVettedAddressCache,
+  resetVettedAddressCache,
+  VETTED_ADDRESS_TTL_MS,
+  vettedAddressCacheSize,
+  writeVettedAddressCache,
+} from './ssrf-cache.js';
+import type { VettedAddress } from './ssrf-types.js';
 import { CredentialError } from './types.js';
 
-export interface VettedAddress {
-  address: string;
-  family: 4 | 6;
-}
-
-interface CacheEntry {
-  addresses: VettedAddress[];
-  expiresAt: number;
-}
-
-/** Max distinct hostnames retained in the pin cache. */
-export const MAX_VETTED_CACHE_ENTRIES = 256;
-
-/** How long a vetted pin remains usable before re-resolution. */
-export const VETTED_ADDRESS_TTL_MS = 60_000;
-
-const vettedAddresses = new Map<string, CacheEntry>();
+export type { VettedAddress } from './ssrf-types.js';
+export {
+  MAX_VETTED_CACHE_ENTRIES,
+  VETTED_ADDRESS_TTL_MS,
+  vettedAddressCacheSize,
+} from './ssrf-cache.js';
 
 /** Strip IPv6 brackets that WHATWG URL.hostname may include. */
 export function normalizeHostname(hostname: string): string {
@@ -62,32 +60,6 @@ export function isUnsafeAddress(address: string): boolean {
   return unsafeRanges.includes(parsed.range());
 }
 
-function readCache(hostname: string): VettedAddress[] | undefined {
-  const entry = vettedAddresses.get(hostname);
-  if (!entry) return undefined;
-  if (Date.now() >= entry.expiresAt) {
-    vettedAddresses.delete(hostname);
-    return undefined;
-  }
-  // Refresh LRU order.
-  vettedAddresses.delete(hostname);
-  vettedAddresses.set(hostname, entry);
-  return entry.addresses;
-}
-
-function writeCache(hostname: string, addresses: VettedAddress[]): void {
-  if (vettedAddresses.has(hostname)) vettedAddresses.delete(hostname);
-  while (vettedAddresses.size >= MAX_VETTED_CACHE_ENTRIES) {
-    const oldest = vettedAddresses.keys().next().value;
-    if (oldest === undefined) break;
-    vettedAddresses.delete(oldest);
-  }
-  vettedAddresses.set(hostname, {
-    addresses,
-    expiresAt: Date.now() + VETTED_ADDRESS_TTL_MS,
-  });
-}
-
 async function resolveHostname(hostname: string): Promise<VettedAddress[]> {
   const family = isIP(hostname);
   if (family === 4 || family === 6) {
@@ -112,25 +84,15 @@ async function resolveHostname(hostname: string): Promise<VettedAddress[]> {
 export async function validatePublicApiBase(raw: string): Promise<string> {
   const base = validateApiBase(raw);
   const hostname = normalizeHostname(new URL(base).hostname);
-  const cached = readCache(hostname);
+  const cached = readVettedAddressCache(hostname);
   if (cached?.length) return base;
   const addresses = await resolveHostname(hostname);
-  writeCache(hostname, addresses);
+  writeVettedAddressCache(hostname, addresses);
   return base;
 }
 
 export function resetPublicAddressCache(): void {
-  vettedAddresses.clear();
-}
-
-/** Test-only: inspect cache size. */
-export function vettedAddressCacheSize(): number {
-  return vettedAddresses.size;
-}
-
-/** Test-only: install a pin without DNS (for local dial/SNI tests). */
-export function __primeVettedAddressesForTests(hostname: string, addresses: VettedAddress[]): void {
-  writeCache(normalizeHostname(hostname), addresses);
+  resetVettedAddressCache();
 }
 
 /**
@@ -140,7 +102,7 @@ export function __primeVettedAddressesForTests(hostname: string, addresses: Vett
  */
 export const pinnedLookup: LookupFunction = (hostname, options, callback) => {
   const host = normalizeHostname(hostname);
-  const addresses = readCache(host);
+  const addresses = readVettedAddressCache(host);
 
   if (!addresses?.length) {
     const err = Object.assign(new Error(`No vetted public address is available for ${host}`), {
@@ -169,19 +131,4 @@ export function publicFetch(input: string | URL, init?: RequestInit): Promise<Re
     ...(init as object),
     dispatcher: publicAgent,
   }) as unknown as Promise<Response>;
-}
-
-/** Attach the SSRF-pinned dispatcher for callers that build their own undici fetch init. */
-export function publicFetchInit(): { dispatcher: Agent } {
-  return { dispatcher: publicAgent };
-}
-
-/** Test-only: Agent with TLS verification disabled for local self-signed listeners. */
-export function createTestPinnedAgent(): Agent {
-  return new Agent({
-    connect: {
-      lookup: pinnedLookup,
-      rejectUnauthorized: false,
-    },
-  });
 }

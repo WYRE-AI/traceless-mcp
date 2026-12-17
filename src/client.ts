@@ -162,8 +162,13 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
   }
 
   if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel();
-    throw new TracelessApiError(`Traceless API returned unexpected redirect (${res.status}).`, res.status);
+    const redirectStatus = res.status;
+    try {
+      await res.body?.cancel();
+    } catch {
+      // Body may already be errored; still report the redirect status.
+    }
+    throw new TracelessApiError(`Traceless API returned unexpected redirect (${redirectStatus}).`, redirectStatus);
   }
 
   let text: string;
@@ -186,10 +191,13 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
     throw new TracelessApiError('Traceless API rejected the credentials.', res.status);
   }
   if (!res.ok) {
-    const message =
+    const vendorMessage =
       parsed && typeof parsed === 'object' && parsed !== null && 'message' in parsed && typeof (parsed as { message: unknown }).message === 'string'
         ? (parsed as { message: string }).message
-        : `Traceless API error (${res.status}).`;
+        : undefined;
+    const message = vendorMessage
+      ? `${vendorMessage} (HTTP ${res.status})`
+      : `Traceless API error (${res.status}).`;
     throw new TracelessApiError(message, res.status);
   }
 

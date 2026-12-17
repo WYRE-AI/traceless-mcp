@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runWithCredentials } from '../client.js';
 import { ALL_TIERS, DEFAULT_TIERS, narrowTiers, parseToolTiers } from '../config.js';
+import { MFA_MAX_FAILED_ATTEMPTS, resetMfaLockoutForTests } from '../mfa-lockout.js';
 import { __setSignRequestForTests } from '../signing.js';
 import { ALL_TOOL_DEFS, buildToolset, pickDeclaredArgs, resetToolsets } from '../tools/index.js';
 import { logger } from '../utils/logger.js';
@@ -19,6 +20,7 @@ import {
 afterEach(() => {
   __setSignRequestForTests(null);
   resetToolsets();
+  resetMfaLockoutForTests();
   vi.restoreAllMocks();
 });
 
@@ -139,7 +141,7 @@ describe('tool dispatch against mocked upstream', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('delivers generated passwords through a short-lived passphrase Trace without returning secrets', async () => {
+  it('delivers generated passwords through a short-lived Trace without returning secrets', async () => {
     __setSignRequestForTests(() => ({}));
     const infoSpy = vi.spyOn(logger, 'info');
     const { calls } = mockUpstream([
@@ -151,7 +153,7 @@ describe('tool dispatch against mocked upstream', () => {
           return jsonResponse({
             success: true,
             delivery_status: 'delivered',
-            trace_id: 'trace-secret-deliveries-1',
+            transaction_id: 'trace-secret-deliveries-1',
             trace_url: 'https://trace.example/bearer-must-not-leak',
           });
         }
@@ -163,6 +165,7 @@ describe('tool dispatch against mocked upstream', () => {
       toolset.dispatch('traceless_password_generate', {
         password_type: 'traceless_strong',
         recipient_email: 'user@example.com',
+        passphrase: 'OutOfBandPassphrase!',
       }),
     );
     expect(res.isError).toBeFalsy();
@@ -170,6 +173,7 @@ describe('tool dispatch against mocked upstream', () => {
     expect(textOf(res)).toContain('trace-secret-deliveries-1');
     expect(textOf(res)).toContain('900');
     expect(textOf(res)).not.toContain('SuperSecretPass1!');
+    expect(textOf(res)).not.toContain('OutOfBandPassphrase!');
     expect(textOf(res)).not.toContain('bearer-must-not-leak');
     expect(infoSpy).toHaveBeenCalledWith('Tool call succeeded', expect.objectContaining({ tool: 'traceless_password_generate' }));
     expect(JSON.stringify(infoSpy.mock.calls)).not.toContain('SuperSecretPass1!');
@@ -178,15 +182,43 @@ describe('tool dispatch against mocked upstream', () => {
       `/api/v1/trace/${FAKE_ORG_UUID}`,
     ]);
     const traceBody = JSON.parse(String(calls[1].body)) as Record<string, unknown>;
-    expect(traceBody).toMatchObject({
+    expect(traceBody).toEqual({
       payload: 'SuperSecretPass1!',
       recipient_email: 'user@example.com',
+      passphrase: 'OutOfBandPassphrase!',
       send_to_user: true,
       ttl: 900,
-      max_views: 1,
     });
-    expect(typeof traceBody.passphrase).toBe('string');
-    expect(String(traceBody.passphrase).length).toBeGreaterThan(10);
+    expect(traceBody).not.toHaveProperty('max_views');
+  });
+
+  it('omits passphrase from the Trace body when the caller does not supply one', async () => {
+    __setSignRequestForTests(() => ({}));
+    const { calls } = mockUpstream([
+      (call) => {
+        if (call.url.pathname.endsWith(`/password/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, password: 'NoPassphrasePass1!', password_type: 'traceless_simple' });
+        }
+        if (call.url.pathname.includes(`/trace/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, transaction_id: 'tx-no-pass' });
+        }
+        return undefined;
+      },
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_password_generate', {
+        password_type: 'traceless_simple',
+        recipient_phone: '+15551234567',
+      }),
+    );
+    expect(res.isError).toBeFalsy();
+    expect(JSON.parse(String(calls[1].body))).toEqual({
+      payload: 'NoPassphrasePass1!',
+      recipient_phone: '+15551234567',
+      send_to_user: true,
+      ttl: 900,
+    });
   });
 
   it('reports real Trace delivery status instead of always delivered', async () => {
@@ -197,7 +229,7 @@ describe('tool dispatch against mocked upstream', () => {
           return jsonResponse({ success: true, password: 'AnotherSecretPass2!', password_type: 'traceless_simple' });
         }
         if (call.url.pathname.includes(`/trace/${FAKE_ORG_UUID}`)) {
-          return jsonResponse({ success: false, delivery_status: 'queued', trace_id: 'trace-queued-1' });
+          return jsonResponse({ success: true, delivery_status: 'queued', transaction_id: 'trace-queued-1' });
         }
         return undefined;
       },
@@ -212,6 +244,38 @@ describe('tool dispatch against mocked upstream', () => {
     expect(res.isError).toBeFalsy();
     expect(textOf(res)).toContain('queued');
     expect(textOf(res)).not.toContain('AnotherSecretPass2!');
+  });
+
+  it('locks MFA complete after too many failed PIN attempts', async () => {
+    __setSignRequestForTests(() => ({}));
+    mockUpstream([
+      always(
+        () =>
+          new Response(JSON.stringify({ message: 'Invalid PIN' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS - 1; i += 1) {
+      const res = await runWithCredentials(FAKE_CREDS, () =>
+        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-lock', mfa_pin: '111111' }),
+      );
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).toContain('Invalid PIN');
+    }
+    const locked = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-lock', mfa_pin: '111111' }),
+    );
+    expect(locked.isError).toBe(true);
+    expect(textOf(locked)).toMatch(/locked/i);
+
+    const stillLocked = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-lock', mfa_pin: '222222' }),
+    );
+    expect(stillLocked.isError).toBe(true);
+    expect(textOf(stillLocked)).toMatch(/locked/i);
   });
 
   it('redacts the generated password on the tool error path', async () => {

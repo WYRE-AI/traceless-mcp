@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import {
   mfaComplete,
   mfaPoll,
@@ -6,8 +5,13 @@ import {
   passwordGenerate,
   traceStart,
 } from '../client.js';
+import {
+  assertMfaCompleteAllowed,
+  recordMfaCompleteFailure,
+  recordMfaCompleteSuccess,
+} from '../mfa-lockout.js';
 import { addRedactionSecret } from '../redaction-scope.js';
-import { ArgumentError } from '../types.js';
+import { ArgumentError, TracelessApiError } from '../types.js';
 import type { ToolArgs, ToolDef } from './types.js';
 
 const MFA_TYPES = ['email', 'sms', 'ticket', 'duo_push', 'ms_push', 'okta_push'] as const;
@@ -17,8 +21,15 @@ const PSA_PLATFORMS = ['cw', 'sn', 'at', 'halo'] as const;
 /** Hard cap on MFA PIN length (exactly six digits; reject anything longer first). */
 export const MAX_MFA_PIN_LENGTH = 6;
 
-/** Short Trace lifetime for generated-password delivery (15 minutes). */
+/**
+ * Short Trace lifetime for generated-password delivery (15 minutes).
+ * Traceless ApiTrace.ttl is optional seconds (default 86400); see
+ * https://assets.traceless.io/Traceless%20API%20v1.3.pdf
+ */
 export const PASSWORD_TRACE_TTL_SECONDS = 900;
+
+/** Documented ApiTrace.ttl default (one day). */
+export const TRACE_TTL_DEFAULT_SECONDS = 86400;
 
 function requireString(args: ToolArgs, key: string): string {
   const value = args[key];
@@ -177,13 +188,42 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     handler: async (args, creds) => {
       const status = optionalString(args, 'status') ?? 'complete';
       if (status !== 'complete') throw new ArgumentError('status must be "complete".');
+      const transaction_id = requireString(args, 'transaction_id');
       const mfa_pin = requireString(args, 'mfa_pin');
       if (mfa_pin.length > MAX_MFA_PIN_LENGTH) {
         throw new ArgumentError(`mfa_pin must be at most ${MAX_MFA_PIN_LENGTH} digits.`);
       }
       if (!/^\d{6}$/.test(mfa_pin)) throw new ArgumentError('mfa_pin must be exactly 6 digits.');
       addRedactionSecret(mfa_pin);
-      return mfaComplete(creds.orgUuid, requireString(args, 'transaction_id'), { status, mfa_pin });
+      assertMfaCompleteAllowed(creds.orgUuid, transaction_id);
+      try {
+        const result = await mfaComplete(creds.orgUuid, transaction_id, { status, mfa_pin });
+        if (
+          result &&
+          typeof result === 'object' &&
+          'success' in result &&
+          (result as { success: unknown }).success === false
+        ) {
+          recordMfaCompleteFailure(creds.orgUuid, transaction_id);
+          const message =
+            'message' in result && typeof (result as { message: unknown }).message === 'string'
+              ? (result as { message: string }).message
+              : 'MFA complete was rejected by Traceless.';
+          throw new TracelessApiError(message);
+        }
+        recordMfaCompleteSuccess(creds.orgUuid, transaction_id);
+        return result;
+      } catch (err) {
+        if (err instanceof ArgumentError) throw err;
+        if (err instanceof TracelessApiError) {
+          try {
+            recordMfaCompleteFailure(creds.orgUuid, transaction_id);
+          } catch (lockErr) {
+            if (lockErr instanceof ArgumentError) throw lockErr;
+          }
+        }
+        throw err;
+      }
     },
   },
   {
@@ -217,8 +257,10 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
           },
           ttl: {
             type: 'integer',
-            description: 'Lifetime in seconds (default 86400).',
+            description:
+              'Lifetime in seconds (Traceless ApiTrace.ttl; default 86400). Positive integer; no published maximum.',
             minimum: 1,
+            maximum: TRACE_TTL_DEFAULT_SECONDS * 7,
           },
         },
         required: ['payload'],
@@ -233,14 +275,24 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       if (email) body.recipient_email = email;
       if (phone) body.recipient_phone = phone;
       const passphrase = optionalPreserveString(args, 'passphrase');
-      if (passphrase) body.passphrase = passphrase;
+      if (passphrase) {
+        addRedactionSecret(passphrase);
+        body.passphrase = passphrase;
+      }
       if (args.send_to_user !== undefined) {
         if (typeof args.send_to_user !== 'boolean') throw new ArgumentError('send_to_user must be a boolean.');
         body.send_to_user = args.send_to_user;
       }
       if (args.ttl !== undefined) {
-        if (typeof args.ttl !== 'number' || !Number.isInteger(args.ttl) || args.ttl < 1) {
-          throw new ArgumentError('ttl must be a positive integer.');
+        if (
+          typeof args.ttl !== 'number' ||
+          !Number.isInteger(args.ttl) ||
+          args.ttl < 1 ||
+          args.ttl > TRACE_TTL_DEFAULT_SECONDS * 7
+        ) {
+          throw new ArgumentError(
+            `ttl must be an integer between 1 and ${TRACE_TTL_DEFAULT_SECONDS * 7} seconds.`,
+          );
         }
         body.ttl = args.ttl;
       }
@@ -252,7 +304,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     tool: {
       name: 'traceless_password_generate',
       description:
-        'Generate a password via Traceless (traceless_simple, traceless_strong, or sha256) and deliver it through a short-lived, passphrase-protected Traceless Trace to a required recipient. Returns only delivery status and trace identifier; never returns the password or Trace URL.',
+        'Generate a password via Traceless (traceless_simple, traceless_strong, or sha256) and deliver it through a short-lived Traceless Trace to a required recipient. Optionally accept a caller-supplied passphrase (shared out of band). Returns only delivery status and transaction identifier; never returns the password, passphrase, or Trace URL.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -268,6 +320,11 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
           recipient_phone: {
             type: 'string',
             description: 'Phone number to SMS the Trace to (required if recipient_email is omitted).',
+          },
+          passphrase: {
+            type: 'string',
+            description:
+              'Optional Trace passphrase the caller will share out of band. Never returned or logged by this tool.',
           },
         },
         required: ['password_type'],
@@ -285,11 +342,15 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       const generated = await passwordGenerate(creds.orgUuid, {
         password_type: requireEnum(args, 'password_type', PASSWORD_TYPES),
       });
+      if (
+        !generated ||
+        typeof generated !== 'object' ||
+        (generated as { success?: unknown }).success === false
+      ) {
+        throw new ArgumentError('Traceless password generation did not succeed; refusing to create a Trace.');
+      }
       const password =
-        typeof generated === 'object' &&
-        generated !== null &&
-        'password' in generated &&
-        typeof (generated as { password?: unknown }).password === 'string'
+        'password' in generated && typeof (generated as { password?: unknown }).password === 'string'
           ? (generated as { password: string }).password
           : '';
       if (!password) {
@@ -297,27 +358,33 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       }
       addRedactionSecret(password);
 
-      const passphrase = randomBytes(18).toString('base64url');
-      addRedactionSecret(passphrase);
+      const passphrase = optionalPreserveString(args, 'passphrase');
+      if (passphrase) addRedactionSecret(passphrase);
 
+      // ApiTrace fields per https://assets.traceless.io/Traceless%20API%20v1.3.pdf — no max_views.
       const traceBody: Record<string, unknown> = {
         payload: password,
-        passphrase,
         send_to_user: true,
         ttl: PASSWORD_TRACE_TTL_SECONDS,
-        max_views: 1,
       };
       if (recipient_email) traceBody.recipient_email = recipient_email;
       if (recipient_phone) traceBody.recipient_phone = recipient_phone;
+      if (passphrase) traceBody.passphrase = passphrase;
 
       const trace = await traceStart(creds.orgUuid, traceBody);
       const traceRecord = trace && typeof trace === 'object' ? (trace as Record<string, unknown>) : {};
-      const traceId =
-        typeof traceRecord.trace_id === 'string'
-          ? traceRecord.trace_id
-          : typeof traceRecord.id === 'string'
-            ? traceRecord.id
-            : '';
+      if (traceRecord.success === false) {
+        throw new TracelessApiError('Traceless Trace creation did not succeed.');
+      }
+
+      const transactionId =
+        typeof traceRecord.transaction_id === 'string'
+          ? traceRecord.transaction_id
+          : typeof traceRecord.trace_id === 'string'
+            ? traceRecord.trace_id
+            : typeof traceRecord.id === 'string'
+              ? traceRecord.id
+              : '';
 
       const deliveryStatus =
         typeof traceRecord.delivery_status === 'string'
@@ -326,13 +393,11 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
             ? traceRecord.status
             : traceRecord.success === true
               ? 'delivered'
-              : traceRecord.success === false
-                ? 'failed'
-                : 'unknown';
+              : 'unknown';
 
       return {
         status: deliveryStatus,
-        trace_id: traceId,
+        transaction_id: transactionId,
         ttl_seconds: PASSWORD_TRACE_TTL_SECONDS,
       };
     },

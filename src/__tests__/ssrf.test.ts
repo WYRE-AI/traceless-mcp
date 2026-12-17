@@ -9,8 +9,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetch as undiciFetch } from 'undici';
 import { CredentialError } from '../types.js';
 import {
-  __primeVettedAddressesForTests,
-  createTestPinnedAgent,
   isUnsafeAddress,
   MAX_VETTED_CACHE_ENTRIES,
   pinnedLookup,
@@ -19,6 +17,7 @@ import {
   VETTED_ADDRESS_TTL_MS,
   vettedAddressCacheSize,
 } from '../ssrf.js';
+import { createTestPinnedAgent, primeVettedAddresses } from './ssrf-test-helpers.js';
 
 afterEach(() => {
   resetPublicAddressCache();
@@ -150,10 +149,9 @@ describe('SSRF protection', () => {
       if (!address || typeof address === 'string') throw new Error('expected TCP address');
       const { port } = address;
 
-      // Pin loopback for the local TLS listener (production validatePublicApiBase rejects it).
-      __primeVettedAddressesForTests('pin-test.example', [{ address: '127.0.0.1', family: 4 }]);
+      // Test helper primes loopback for the local TLS listener (not exported from production ssrf.ts).
+      primeVettedAddresses('pin-test.example', [{ address: '127.0.0.1', family: 4 }]);
 
-      // DNS rebinding to a different public IP must not change the pin.
       const dnsLookup = vi
         .spyOn(dnsPromises, 'lookup')
         .mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
@@ -180,7 +178,6 @@ describe('SSRF protection', () => {
         expect(seenHosts).toEqual([`pin-test.example:${port}`]);
         expect(seenSni).toEqual(['pin-test.example']);
 
-        // Unvetted hostname fails closed at dial time.
         await expect(
           undiciFetch(`https://rebinding.example:${port}/`, { dispatcher: agent }),
         ).rejects.toThrow(/No vetted public address|fetch failed/i);
