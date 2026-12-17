@@ -211,7 +211,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       if (!/^\d{6}$/.test(mfa_pin)) throw new ArgumentError('mfa_pin must be exactly 6 digits.');
       addRedactionSecret(mfa_pin);
       // Reserve a slot before the vendor call so parallel completions cannot exceed the cap.
-      admitMfaCompleteAttempt(creds.orgUuid, transaction_id);
+      const reservation = admitMfaCompleteAttempt(creds.orgUuid, transaction_id);
       try {
         const result = await mfaComplete(creds.orgUuid, transaction_id, { status, mfa_pin });
         if (
@@ -226,12 +226,12 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
               : 'MFA complete was rejected by Traceless.';
           throw new TracelessApiError(message);
         }
-        recordMfaCompleteSuccess(creds.orgUuid, transaction_id);
+        recordMfaCompleteSuccess(reservation);
         return result;
       } catch (err) {
         if (err instanceof TracelessApiError) {
           try {
-            recordMfaCompleteFailure(creds.orgUuid, transaction_id);
+            recordMfaCompleteFailure(reservation);
           } catch (lockErr) {
             if (lockErr instanceof ArgumentError) {
               // Preserve vendor status when this attempt triggers lockout.
@@ -240,7 +240,8 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
           }
           throw err;
         }
-        releaseMfaCompleteAttempt(creds.orgUuid, transaction_id);
+        // DNS / signing / abort / credential errors: release without counting a failure.
+        releaseMfaCompleteAttempt(reservation);
         throw err;
       }
     },

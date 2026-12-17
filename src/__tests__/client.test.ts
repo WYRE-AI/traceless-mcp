@@ -1,3 +1,4 @@
+import { promises as dnsPromises } from 'node:dns';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildUrl,
@@ -8,12 +9,15 @@ import {
   tracelessRequest,
 } from '../client.js';
 import { __setSignRequestForTests, SigningNotConfiguredError } from '../signing.js';
-import { ArgumentError } from '../types.js';
+import { resetPublicAddressCache } from '../ssrf.js';
+import { ArgumentError, TracelessApiError } from '../types.js';
 import { FAKE_API_BASE, FAKE_CREDS, FAKE_ORG_UUID, jsonResponse, mockUpstream } from './helpers.js';
 
 afterEach(() => {
   __setSignRequestForTests(null);
+  resetPublicAddressCache();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('buildUrl / path encoding', () => {
@@ -34,6 +38,31 @@ describe('tracelessRequest signing gate', () => {
         tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1` }),
       ),
     ).rejects.toBeInstanceOf(SigningNotConfiguredError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('tracelessRequest DNS timeout', () => {
+  it('aborts hung DNS validation using the request timeout before signing', async () => {
+    vi.stubEnv('TRACELESS_REQUEST_TIMEOUT_MS', '50');
+    resetPublicAddressCache();
+    vi.spyOn(dnsPromises, 'lookup').mockImplementation(
+      () =>
+        new Promise(() => {
+          /* hang forever */
+        }) as Promise<never>,
+    );
+    __setSignRequestForTests(() => {
+      throw new Error('signRequest must not run when DNS is hung');
+    });
+    const { fetchMock } = mockUpstream();
+
+    await expect(
+      runWithCredentials(
+        { ...FAKE_CREDS, apiBase: 'https://hung-dns.example' },
+        () => tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx1` }),
+      ),
+    ).rejects.toBeInstanceOf(TracelessApiError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

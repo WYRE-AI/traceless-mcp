@@ -38,7 +38,11 @@ Jev (TypeSafe `jev-latest`, 2026-12-16) classified every tool as `admin` (poll c
 
 ## Deploy notes
 
-**`maxReplicas` must be `1`** for this sidecar until MFA complete lockout uses a shared store. Failed-PIN lockout (`traceless_mfa_complete`) is process-local in-memory state: extra replicas each get their own counter and an attacker can multiply attempts by the replica count. Keep Azure Container Apps (or equivalent) at a single replica, or enforce an equivalent per-org/per-transaction limit in Conduit.
+**`maxReplicas` must be `1`** for this sidecar until MFA complete lockout uses a shared store. Failed-PIN lockout (`traceless_mfa_complete`) is process-local in-memory state: extra replicas each get their own counter and an attacker can multiply attempts by the replica count.
+
+HTTP startup **enforces** this: set `TRACELESS_MAX_REPLICAS=1` (matching ACA `maxReplicas: 1`), or set `TRACELESS_MULTI_REPLICA_ACK=1` only when Conduit (or a shared store) enforces an equivalent per-org MFA complete limit. Local insecure loopback (`MCP_ALLOW_INSECURE_DEV=1`) skips the check.
+
+The in-memory counters **reset on process replacement** (restart, crash, or Azure revision update). A limit that survives replacement is still required before enrolment: shared store, or Conduit per-org rate limit on `traceless_mfa_complete`.
 
 ## Development
 

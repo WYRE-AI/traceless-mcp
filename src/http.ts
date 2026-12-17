@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { runWithCredentials } from './client.js';
 import {
   API_BASE_ENV,
+  assertMfaLockoutReplicaConfig,
   lockGatewayMode,
   MAX_BODY_BYTES,
   narrowTiers,
@@ -132,6 +133,12 @@ export function resolveHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpCon
         `Refusing to start: AUTH_MODE=env requires usable ${ORG_UUID_ENV}, ${SIGNING_SECRET_ENV}, and ${API_BASE_ENV}. ${(err as Error).message}`,
       );
     }
+  }
+
+  try {
+    assertMfaLockoutReplicaConfig(env);
+  } catch (err) {
+    throw new StartupError((err as Error).message);
   }
 
   const allowedHosts = parseAllowedHosts(env.MCP_ALLOWED_HOSTS) ?? (secret ? null : new Set(['127.0.0.1', 'localhost', '::1']));

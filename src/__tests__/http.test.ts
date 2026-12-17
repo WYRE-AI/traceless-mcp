@@ -25,6 +25,8 @@ const ENV_KEYS = [
   'TRACELESS_SIGNING_SECRET',
   'TRACELESS_API_BASE',
   'TRACELESS_TOOL_TIERS',
+  'TRACELESS_MAX_REPLICAS',
+  'TRACELESS_MULTI_REPLICA_ACK',
 ];
 const saved = new Map(ENV_KEYS.map((k) => [k, process.env[k]]));
 const servers: Server[] = [];
@@ -100,9 +102,39 @@ describe('resolveHttpConfig (startup fails closed)', () => {
   });
 
   it('accepts a strong secret in gateway mode without env Traceless credentials', () => {
-    const cfg = resolveHttpConfig({ CONDUIT_S2S_SECRET: FAKE_S2S_SECRET, AUTH_MODE: 'gateway', MCP_HTTP_PORT: '8080' });
+    const cfg = resolveHttpConfig({
+      CONDUIT_S2S_SECRET: FAKE_S2S_SECRET,
+      AUTH_MODE: 'gateway',
+      MCP_HTTP_PORT: '8080',
+      TRACELESS_MAX_REPLICAS: '1',
+    });
     expect(cfg.authMode).toBe('gateway');
     expect(cfg.s2sSecret).toBe(FAKE_S2S_SECRET);
+  });
+
+  it('refuses to start without TRACELESS_MAX_REPLICAS=1 or multi-replica ACK', () => {
+    expect(() =>
+      resolveHttpConfig({ CONDUIT_S2S_SECRET: FAKE_S2S_SECRET, AUTH_MODE: 'gateway', MCP_HTTP_PORT: '8080' }),
+    ).toThrow(/TRACELESS_MAX_REPLICAS=1/);
+  });
+
+  it('allows multi-replica only with an explicit ACK', () => {
+    const cfg = resolveHttpConfig({
+      CONDUIT_S2S_SECRET: FAKE_S2S_SECRET,
+      AUTH_MODE: 'gateway',
+      MCP_HTTP_PORT: '8080',
+      TRACELESS_MULTI_REPLICA_ACK: '1',
+    });
+    expect(cfg.authMode).toBe('gateway');
+  });
+
+  it('skips the replica check for insecure local development', () => {
+    const cfg = resolveHttpConfig({
+      AUTH_MODE: 'gateway',
+      MCP_ALLOW_INSECURE_DEV: '1',
+      MCP_HTTP_PORT: '8080',
+    });
+    expect(cfg.host).toBe('127.0.0.1');
   });
 });
 

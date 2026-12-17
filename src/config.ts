@@ -95,6 +95,29 @@ export function isGatewayMode(): boolean {
   }
 }
 
+/**
+ * MFA lockout is process-local. HTTP startup requires an explicit single-replica
+ * declaration (TRACELESS_MAX_REPLICAS=1) matching ACA maxReplicas=1, or an
+ * acknowledgement that Conduit (or a shared store) enforces an equivalent limit.
+ */
+export const MAX_REPLICAS_ENV = 'TRACELESS_MAX_REPLICAS';
+export const MULTI_REPLICA_ACK_ENV = 'TRACELESS_MULTI_REPLICA_ACK';
+
+/**
+ * Fails closed unless the operator declares maxReplicas=1 or acknowledges a
+ * multi-replica deployment with an external MFA complete rate limit.
+ * Skipped when MCP_ALLOW_INSECURE_DEV=1 (loopback local development).
+ */
+export function assertMfaLockoutReplicaConfig(env: NodeJS.ProcessEnv = process.env): void {
+  if ((env.MCP_ALLOW_INSECURE_DEV ?? '').trim() === '1') return;
+  if ((env[MULTI_REPLICA_ACK_ENV] ?? '').trim() === '1') return;
+  const raw = (env[MAX_REPLICAS_ENV] ?? '').trim();
+  if (raw === '1') return;
+  throw new Error(
+    `Refusing to start: MFA complete lockout is process-local in-memory state. Set ${MAX_REPLICAS_ENV}=1 (Azure Container Apps maxReplicas=1), or set ${MULTI_REPLICA_ACK_ENV}=1 only when Conduit (or a shared store) enforces an equivalent per-org MFA complete limit that survives replica count and process replacement.`,
+  );
+}
+
 /** Header Conduit may send to narrow (never widen) the enabled tiers for one request. */
 export const TOOL_TIERS_HEADER = 'x-conduit-tool-tiers';
 

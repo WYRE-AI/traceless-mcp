@@ -121,9 +121,45 @@ async function readBody(res: Response): Promise<string> {
  * Perform a signed Traceless API call. Signing currently throws until the
  * algorithm is established; callers surface that as a clear tool error.
  */
+/** Race a promise against an AbortSignal so DNS validation shares the request timeout. */
+async function withAbortSignal<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  if (signal.aborted) {
+    throw new TracelessApiError('The Traceless API request timed out or was unreachable.');
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new TracelessApiError('The Traceless API request timed out or was unreachable.'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function tracelessRequest(req: TracelessRequest): Promise<unknown> {
   const creds = resolveCredentials();
-  const apiBase = await validatePublicApiBase(creds.apiBase);
+  const signal = requestSignal();
+
+  // DNS validation runs before signing and must share the same timeout as fetch,
+  // otherwise an MFA in-flight reservation can be held indefinitely on a hung lookup.
+  let apiBase: string;
+  try {
+    apiBase = await withAbortSignal(signal, validatePublicApiBase(creds.apiBase));
+  } catch (err) {
+    if (err instanceof TracelessApiError || err instanceof CredentialError || err instanceof ArgumentError) {
+      throw err;
+    }
+    throw new TracelessApiError('The Traceless API request timed out or was unreachable.');
+  }
+
   const url = buildUrl(apiBase, req.path);
   const bodyText = req.body === undefined ? '' : JSON.stringify(req.body);
 
@@ -154,7 +190,7 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
       headers,
       body: bodyText || undefined,
       redirect: 'manual',
-      signal: requestSignal(),
+      signal,
     });
   } catch (err) {
     if (err instanceof TracelessApiError) throw err;
