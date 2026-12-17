@@ -13,7 +13,7 @@ import { FAKE_API_BASE, FAKE_CREDS, FAKE_ORG_UUID, jsonResponse, mockUpstream } 
 
 afterEach(() => {
   __setSignRequestForTests(null);
-  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('buildUrl / path encoding', () => {

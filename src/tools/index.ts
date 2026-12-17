@@ -2,6 +2,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { resolveCredentials, runWithAbortSignal } from '../client.js';
 import { ALL_TIERS, maxResponseChars, parseToolTiers, TOOL_TIERS_ENV, type ToolTier } from '../config.js';
 import { renderSafe } from '../redact.js';
+import { runWithRedactionScope, scopedRedactionSecrets } from '../redaction-scope.js';
 import { SigningNotConfiguredError } from '../signing.js';
 import { ArgumentError, CredentialError, TracelessApiError } from '../types.js';
 import { logger } from '../utils/logger.js';
@@ -58,26 +59,29 @@ export function buildToolset(tiers: ReadonlySet<ToolTier>): Toolset {
     const def = byName.get(name);
     if (!def || !tiers.has(def.tier)) return errorResult(`Unknown tool: ${name}`);
 
-    const started = Date.now();
-    let signingSecret: string | undefined;
-    try {
-      const creds = resolveCredentials();
-      signingSecret = creds.signingSecret;
-      const value = await runWithAbortSignal(signal, () => def.handler(pickDeclaredArgs(def.tool, rawArgs), creds));
-      logger.info('Tool call succeeded', { tool: name, ms: Date.now() - started });
-      return { content: [{ type: 'text', text: renderSafe(value, maxResponseChars(), [signingSecret]) }] };
-    } catch (err) {
-      logger.warn('Tool call failed', {
-        tool: name,
-        ms: Date.now() - started,
-        status: err instanceof TracelessApiError ? err.status : undefined,
-        errorType: err instanceof Error ? err.constructor.name : typeof err,
-      });
-      if (!isKnownError(err)) {
-        logger.error('Unexpected tool error', { tool: name, error: renderSafe(String(err), 500, [signingSecret]) });
+    return runWithRedactionScope(async () => {
+      const started = Date.now();
+      let signingSecret: string | undefined;
+      const secrets = (): Array<string | undefined> => [signingSecret, ...scopedRedactionSecrets()];
+      try {
+        const creds = resolveCredentials();
+        signingSecret = creds.signingSecret;
+        const value = await runWithAbortSignal(signal, () => def.handler(pickDeclaredArgs(def.tool, rawArgs), creds));
+        logger.info('Tool call succeeded', { tool: name, ms: Date.now() - started });
+        return { content: [{ type: 'text', text: renderSafe(value, maxResponseChars(), secrets()) }] };
+      } catch (err) {
+        logger.warn('Tool call failed', {
+          tool: name,
+          ms: Date.now() - started,
+          status: err instanceof TracelessApiError ? err.status : undefined,
+          errorType: err instanceof Error ? err.constructor.name : typeof err,
+        });
+        if (!isKnownError(err)) {
+          logger.error('Unexpected tool error', { tool: name, error: renderSafe(String(err), 500, secrets()) });
+        }
+        return errorResult(renderSafe(describeError(err), 4000, secrets()));
       }
-      return errorResult(renderSafe(describeError(err), 4000, [signingSecret]));
-    }
+    });
   }
 
   return { tiers, tools, dispatch };

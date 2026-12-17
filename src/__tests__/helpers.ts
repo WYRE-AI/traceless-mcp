@@ -1,4 +1,5 @@
 import { vi } from 'vitest';
+import * as ssrf from '../ssrf.js';
 import type { CallToolResult } from '../tools/types.js';
 import type { TracelessCredentials } from '../types.js';
 
@@ -39,7 +40,7 @@ export interface RecordedCall {
 
 export type Route = (call: RecordedCall) => Response | undefined | Promise<Response | undefined>;
 
-/** Stubs globalThis.fetch as the Traceless API. Unmatched requests answer 599. */
+/** Stubs ssrf.publicFetch (undici) as the Traceless API. Unmatched requests answer 599. */
 export function mockUpstream(routes: Route[] = []) {
   const calls: RecordedCall[] = [];
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -48,7 +49,13 @@ export function mockUpstream(routes: Route[] = []) {
     new Headers(init?.headers).forEach((value, key) => {
       headers[key] = value;
     });
-    const call: RecordedCall = { method: init?.method ?? 'GET', url, headers, redirect: init?.redirect, body: init?.body };
+    const call: RecordedCall = {
+      method: init?.method ?? 'GET',
+      url,
+      headers,
+      redirect: init?.redirect,
+      body: init?.body,
+    };
     calls.push(call);
     for (const route of routes) {
       const response = await route(call);
@@ -56,7 +63,7 @@ export function mockUpstream(routes: Route[] = []) {
     }
     return new Response(`unmatched ${call.method} ${url.pathname}`, { status: 599 });
   });
-  vi.stubGlobal('fetch', fetchMock);
+  vi.spyOn(ssrf, 'publicFetch').mockImplementation(fetchMock as typeof ssrf.publicFetch);
   return { calls, fetchMock };
 }
 

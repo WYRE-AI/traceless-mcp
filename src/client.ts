@@ -17,7 +17,7 @@ import {
 import { credentialsFromEnv } from './credentials.js';
 import { signRequest, SigningNotConfiguredError } from './signing.js';
 import { ArgumentError, CredentialError, TracelessApiError, type TracelessCredentials } from './types.js';
-import { publicFetchInit, validatePublicApiBase } from './ssrf.js';
+import { publicFetch, validatePublicApiBase } from './ssrf.js';
 import { VERSION } from './version.js';
 
 const credentialStore = new AsyncLocalStorage<TracelessCredentials>();
@@ -149,13 +149,12 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
 
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await publicFetch(url, {
       method: req.method,
       headers,
       body: bodyText || undefined,
       redirect: 'manual',
       signal: requestSignal(),
-      ...publicFetchInit(url),
     });
   } catch (err) {
     if (err instanceof TracelessApiError) throw err;

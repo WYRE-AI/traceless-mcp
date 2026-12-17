@@ -19,7 +19,7 @@ import {
 afterEach(() => {
   __setSignRequestForTests(null);
   resetToolsets();
-  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('tool catalog', () => {
@@ -107,7 +107,39 @@ describe('tool dispatch against mocked upstream', () => {
     expect(textOf(res)).toContain('COMPLETE');
   });
 
-  it('delivers generated passwords through a Trace without returning the password', async () => {
+  it('requires a recipient before generating a password Trace', async () => {
+    __setSignRequestForTests(() => ({}));
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_password_generate', { password_type: 'traceless_strong' }),
+    );
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toMatch(/recipient_email or recipient_phone is required/i);
+  });
+
+  it('rejects an empty generated password before creating a Trace', async () => {
+    __setSignRequestForTests(() => ({}));
+    const { calls } = mockUpstream([
+      (call) => {
+        if (call.method === 'POST' && call.url.pathname.endsWith(`/password/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, password: '', password_type: 'traceless_strong' });
+        }
+        return undefined;
+      },
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_password_generate', {
+        password_type: 'traceless_strong',
+        recipient_email: 'user@example.com',
+      }),
+    );
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toMatch(/empty password/i);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('delivers generated passwords through a short-lived passphrase Trace without returning secrets', async () => {
     __setSignRequestForTests(() => ({}));
     const infoSpy = vi.spyOn(logger, 'info');
     const { calls } = mockUpstream([
@@ -116,25 +148,111 @@ describe('tool dispatch against mocked upstream', () => {
           return jsonResponse({ success: true, password: 'SuperSecretPass1!', password_type: 'traceless_strong' });
         }
         if (call.method === 'POST' && call.url.pathname.includes(`/trace/${FAKE_ORG_UUID}`)) {
-          return jsonResponse({ success: true, trace_id: 'trace-secret-deliveries-1' });
+          return jsonResponse({
+            success: true,
+            delivery_status: 'delivered',
+            trace_id: 'trace-secret-deliveries-1',
+            trace_url: 'https://trace.example/bearer-must-not-leak',
+          });
         }
         return undefined;
       },
     ]);
     const toolset = buildToolset(parseToolTiers(undefined));
     const res = await runWithCredentials(FAKE_CREDS, () =>
-      toolset.dispatch('traceless_password_generate', { password_type: 'traceless_strong' }),
+      toolset.dispatch('traceless_password_generate', {
+        password_type: 'traceless_strong',
+        recipient_email: 'user@example.com',
+      }),
     );
     expect(res.isError).toBeFalsy();
     expect(textOf(res)).toContain('delivered');
     expect(textOf(res)).toContain('trace-secret-deliveries-1');
+    expect(textOf(res)).toContain('900');
     expect(textOf(res)).not.toContain('SuperSecretPass1!');
+    expect(textOf(res)).not.toContain('bearer-must-not-leak');
     expect(infoSpy).toHaveBeenCalledWith('Tool call succeeded', expect.objectContaining({ tool: 'traceless_password_generate' }));
     expect(JSON.stringify(infoSpy.mock.calls)).not.toContain('SuperSecretPass1!');
     expect(calls.map((call) => call.url.pathname)).toEqual([
       `/api/v1/password/${FAKE_ORG_UUID}`,
       `/api/v1/trace/${FAKE_ORG_UUID}`,
     ]);
+    const traceBody = JSON.parse(String(calls[1].body)) as Record<string, unknown>;
+    expect(traceBody).toMatchObject({
+      payload: 'SuperSecretPass1!',
+      recipient_email: 'user@example.com',
+      send_to_user: true,
+      ttl: 900,
+      max_views: 1,
+    });
+    expect(typeof traceBody.passphrase).toBe('string');
+    expect(String(traceBody.passphrase).length).toBeGreaterThan(10);
+  });
+
+  it('reports real Trace delivery status instead of always delivered', async () => {
+    __setSignRequestForTests(() => ({}));
+    mockUpstream([
+      (call) => {
+        if (call.url.pathname.endsWith(`/password/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, password: 'AnotherSecretPass2!', password_type: 'traceless_simple' });
+        }
+        if (call.url.pathname.includes(`/trace/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: false, delivery_status: 'queued', trace_id: 'trace-queued-1' });
+        }
+        return undefined;
+      },
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_password_generate', {
+        password_type: 'traceless_simple',
+        recipient_phone: '+15551234567',
+      }),
+    );
+    expect(res.isError).toBeFalsy();
+    expect(textOf(res)).toContain('queued');
+    expect(textOf(res)).not.toContain('AnotherSecretPass2!');
+  });
+
+  it('redacts the generated password on the tool error path', async () => {
+    __setSignRequestForTests(() => ({}));
+    mockUpstream([
+      (call) => {
+        if (call.url.pathname.endsWith(`/password/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, password: 'LeakMeOnErrorPath99!', password_type: 'traceless_strong' });
+        }
+        if (call.url.pathname.includes(`/trace/${FAKE_ORG_UUID}`)) {
+          return new Response(JSON.stringify({ message: 'Trace failed LeakMeOnErrorPath99!' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return undefined;
+      },
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_password_generate', {
+        password_type: 'traceless_strong',
+        recipient_email: 'user@example.com',
+      }),
+    );
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).not.toContain('LeakMeOnErrorPath99!');
+    expect(textOf(res)).toContain('[REDACTED]');
+  });
+
+  it('caps MFA PIN length before accepting the pin', async () => {
+    __setSignRequestForTests(() => ({}));
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const tooLong = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_complete', {
+        transaction_id: 'tx1',
+        mfa_pin: '1234567',
+      }),
+    );
+    expect(tooLong.isError).toBe(true);
+    expect(textOf(tooLong)).toMatch(/at most 6 digits/i);
   });
 
   it('includes the upstream status in tool error output', async () => {
