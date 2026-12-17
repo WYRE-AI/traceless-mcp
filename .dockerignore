@@ -1,0 +1,15 @@
+node_modules
+dist
+coverage
+.git
+.github
+.env
+.env.*
+*.md
+!README.md
+src/__tests__
+vitest.config.ts
+.eslintrc*
+.prettierrc*
+*.log
+.DS_Store

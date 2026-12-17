@@ -1,0 +1,60 @@
+{
+  "name": "@wyre-ai/traceless-mcp",
+  "version": "0.1.0",
+  "description": "WYRE REST sidecar MCP for the Traceless API: MFA identity verification, secure Trace delivery, and password generation.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "traceless-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "tool-tiers.json"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WYRE-AI/traceless-mcp"
+  },
+  "homepage": "https://github.com/WYRE-AI/traceless-mcp",
+  "bugs": {
+    "url": "https://github.com/WYRE-AI/traceless-mcp/issues"
+  },
+  "scripts": {
+    "build": "tsup",
+    "prebuild": "npm run clean",
+    "dev": "tsup --watch",
+    "start": "node dist/index.js",
+    "start:http": "MCP_TRANSPORT=http node dist/http.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "traceless",
+    "mcp",
+    "model-context-protocol",
+    "mfa",
+    "msp"
+  ],
+  "author": "WYRE Technology",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ipaddr.js": "^2.5.0",
+    "undici": "^8.14.1"
+  },
+  "devDependencies": {
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/github": "^12.0.8",
+    "@semantic-release/npm": "^13.1.4",
+    "@types/node": "^22.10.0",
+    "semantic-release": "^25.0.9",
+    "tsup": "^8.5.0",
+    "typescript": "~5.9.0",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.10.0"
+  }
+}
