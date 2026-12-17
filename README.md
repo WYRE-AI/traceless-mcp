@@ -60,6 +60,10 @@ MCP_ALLOW_INSECURE_DEV=1 MCP_TRANSPORT=http AUTH_MODE=gateway npm run start:http
 
 See `.env.example`. Never commit real secrets; never log `CONDUIT_S2S_SECRET` or the Traceless signing secret.
 
+## Releases
+
+Published versions and container images are produced by semantic-release on pushes to `main` that include a conventional commit (`feat:`, `fix:`, …). Images are published to `ghcr.io/wyre-ai/traceless-mcp`.
+
 ## Blockers
 
 1. Production API host unconfirmed (`dev.traceless.io` NXDOMAIN).
