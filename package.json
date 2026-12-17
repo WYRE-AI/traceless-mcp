@@ -40,7 +40,9 @@
   "author": "WYRE Technology",
   "license": "Apache-2.0",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ipaddr.js": "^2.5.0",
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

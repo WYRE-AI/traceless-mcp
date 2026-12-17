@@ -8,7 +8,7 @@ import type { TracelessCredentials } from '../types.js';
 export const FAKE_ORG_UUID = '11111111-2222-4333-8444-555555555555';
 export const FAKE_SIGNING_SECRET = 'traceless-test-signing-secret-not-real-ABCDEF';
 export const FAKE_ENV_SECRET = 'traceless-env-secret-must-not-be-used-000000';
-export const FAKE_API_BASE = 'https://traceless.test.example';
+export const FAKE_API_BASE = 'https://8.8.8.8';
 export const FAKE_S2S_SECRET = 'test-s2s-7Hq2Lw9Zr4Kx8Mv3Nb6Pc1Td5Fg0Yj';
 
 export const FAKE_CREDS: TracelessCredentials = {

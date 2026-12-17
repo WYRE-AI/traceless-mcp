@@ -17,6 +17,7 @@ import {
 import { credentialsFromEnv } from './credentials.js';
 import { signRequest, SigningNotConfiguredError } from './signing.js';
 import { ArgumentError, CredentialError, TracelessApiError, type TracelessCredentials } from './types.js';
+import { publicFetchInit, validatePublicApiBase } from './ssrf.js';
 import { VERSION } from './version.js';
 
 const credentialStore = new AsyncLocalStorage<TracelessCredentials>();
@@ -122,7 +123,8 @@ async function readBody(res: Response): Promise<string> {
  */
 export async function tracelessRequest(req: TracelessRequest): Promise<unknown> {
   const creds = resolveCredentials();
-  const url = buildUrl(creds.apiBase, req.path);
+  const apiBase = await validatePublicApiBase(creds.apiBase);
+  const url = buildUrl(apiBase, req.path);
   const bodyText = req.body === undefined ? '' : JSON.stringify(req.body);
 
   let signedHeaders: Record<string, string>;
@@ -153,6 +155,7 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
       body: bodyText || undefined,
       redirect: 'manual',
       signal: requestSignal(),
+      ...publicFetchInit(url),
     });
   } catch (err) {
     if (err instanceof TracelessApiError) throw err;

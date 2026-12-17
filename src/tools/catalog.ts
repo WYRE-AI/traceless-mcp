@@ -240,7 +240,7 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
     tool: {
       name: 'traceless_password_generate',
       description:
-        'Generate a password via Traceless (traceless_simple, traceless_strong, or sha256). The password is returned into model context — treat as sensitive.',
+        'Generate a password via Traceless (traceless_simple, traceless_strong, or sha256) and deliver it through a secure Traceless Trace. Returns only delivery status and trace identifier; never returns the password.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -255,7 +255,20 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    handler: async (args, creds) =>
-      passwordGenerate(creds.orgUuid, { password_type: requireEnum(args, 'password_type', PASSWORD_TYPES) }),
+    handler: async (args, creds) => {
+      const generated = await passwordGenerate(creds.orgUuid, { password_type: requireEnum(args, 'password_type', PASSWORD_TYPES) });
+      const password = typeof generated === 'object' && generated !== null && 'password' in generated && typeof (generated as { password?: unknown }).password === 'string'
+        ? (generated as { password: string }).password
+        : '';
+      const trace = await traceStart(creds.orgUuid, { payload: password, send_to_user: true });
+      const traceRecord = trace && typeof trace === 'object' ? (trace as Record<string, unknown>) : {};
+      const traceId = typeof traceRecord.trace_id === 'string' ? traceRecord.trace_id : typeof traceRecord.id === 'string' ? traceRecord.id : '';
+      const traceUrl = typeof traceRecord.trace_url === 'string' ? traceRecord.trace_url : typeof traceRecord.url === 'string' ? traceRecord.url : '';
+      return {
+        status: 'delivered',
+        ...(traceUrl ? { trace_url: traceUrl } : {}),
+        trace_id: traceId,
+      };
+    },
   },
 ];

@@ -4,6 +4,7 @@ import { runWithCredentials } from '../client.js';
 import { ALL_TIERS, DEFAULT_TIERS, narrowTiers, parseToolTiers } from '../config.js';
 import { __setSignRequestForTests } from '../signing.js';
 import { ALL_TOOL_DEFS, buildToolset, pickDeclaredArgs, resetToolsets } from '../tools/index.js';
+import { logger } from '../utils/logger.js';
 import {
   always,
   FAKE_CREDS,
@@ -106,16 +107,34 @@ describe('tool dispatch against mocked upstream', () => {
     expect(textOf(res)).toContain('COMPLETE');
   });
 
-  it('redacts password fields from tool results', async () => {
+  it('delivers generated passwords through a Trace without returning the password', async () => {
     __setSignRequestForTests(() => ({}));
-    mockUpstream([always(() => jsonResponse({ success: true, password: 'SuperSecretPass1!', password_type: 'traceless_strong' }))]);
+    const infoSpy = vi.spyOn(logger, 'info');
+    const { calls } = mockUpstream([
+      (call) => {
+        if (call.method === 'POST' && call.url.pathname.endsWith(`/password/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, password: 'SuperSecretPass1!', password_type: 'traceless_strong' });
+        }
+        if (call.method === 'POST' && call.url.pathname.includes(`/trace/${FAKE_ORG_UUID}`)) {
+          return jsonResponse({ success: true, trace_id: 'trace-secret-deliveries-1' });
+        }
+        return undefined;
+      },
+    ]);
     const toolset = buildToolset(parseToolTiers(undefined));
     const res = await runWithCredentials(FAKE_CREDS, () =>
       toolset.dispatch('traceless_password_generate', { password_type: 'traceless_strong' }),
     );
     expect(res.isError).toBeFalsy();
-    expect(textOf(res)).toContain('[REDACTED]');
+    expect(textOf(res)).toContain('delivered');
+    expect(textOf(res)).toContain('trace-secret-deliveries-1');
     expect(textOf(res)).not.toContain('SuperSecretPass1!');
+    expect(infoSpy).toHaveBeenCalledWith('Tool call succeeded', expect.objectContaining({ tool: 'traceless_password_generate' }));
+    expect(JSON.stringify(infoSpy.mock.calls)).not.toContain('SuperSecretPass1!');
+    expect(calls.map((call) => call.url.pathname)).toEqual([
+      `/api/v1/password/${FAKE_ORG_UUID}`,
+      `/api/v1/trace/${FAKE_ORG_UUID}`,
+    ]);
   });
 
   it('includes the upstream status in tool error output', async () => {
