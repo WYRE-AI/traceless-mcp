@@ -12,6 +12,8 @@ import Address from 'ipaddr.js';
 import { validateApiBase } from './credentials.js';
 import {
   holdVettedAddress,
+  MAX_HELD_PIN_ENTRIES,
+  MAX_ORG_HELD_PINS,
   MAX_VETTED_CACHE_ENTRIES,
   readVettedAddressCache,
   releaseVettedAddress,
@@ -19,13 +21,17 @@ import {
   VETTED_ADDRESS_TTL_MS,
   vettedAddressCacheSize,
   writeVettedAddressCache,
+  type PinHold,
 } from './ssrf-cache.js';
 import type { VettedAddress } from './ssrf-types.js';
 import { CredentialError } from './types.js';
 
 export type { VettedAddress } from './ssrf-types.js';
+export type { PinHold } from './ssrf-cache.js';
 export {
   holdVettedAddress,
+  MAX_HELD_PIN_ENTRIES,
+  MAX_ORG_HELD_PINS,
   MAX_VETTED_CACHE_ENTRIES,
   releaseVettedAddress,
   VETTED_ADDRESS_TTL_MS,
@@ -98,15 +104,15 @@ export async function validatePublicApiBase(raw: string): Promise<string> {
 /**
  * Hold the preflight pin through dial/connect. Caller must release in a finally
  * so TTL/eviction cannot drop the pin between validatePublicApiBase and connect.
+ * Holds are attributed to orgUuid (per-tenant concurrency cap).
  */
-export function holdPublicApiBasePin(apiBase: string): string {
+export function holdPublicApiBasePin(apiBase: string, orgUuid: string): PinHold {
   const hostname = normalizeHostname(new URL(apiBase).hostname);
-  holdVettedAddress(hostname);
-  return hostname;
+  return holdVettedAddress(hostname, orgUuid);
 }
 
-export function releasePublicApiBasePin(hostname: string): void {
-  releaseVettedAddress(hostname);
+export function releasePublicApiBasePin(hold: PinHold): void {
+  releaseVettedAddress(hold);
 }
 
 /** True when undici/connect failed because the local SSRF pin was missing. */

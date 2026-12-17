@@ -7,10 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetch as undiciFetch } from 'undici';
-import { CredentialError } from '../types.js';
+import { CredentialError, TracelessApiError } from '../types.js';
 import {
   holdPublicApiBasePin,
   isUnsafeAddress,
+  MAX_HELD_PIN_ENTRIES,
+  MAX_ORG_HELD_PINS,
   MAX_VETTED_CACHE_ENTRIES,
   pinnedLookup,
   releasePublicApiBasePin,
@@ -19,7 +21,13 @@ import {
   VETTED_ADDRESS_TTL_MS,
   vettedAddressCacheSize,
 } from '../ssrf.js';
-import { vettedAddressHoldCountForTests } from '../ssrf-cache.js';
+import {
+  heldPinMapSizeForTests,
+  orgHeldPinCountForTests,
+  vettedAddressHoldCountForTests,
+  type PinHold,
+} from '../ssrf-cache.js';
+import { FAKE_ORG_UUID } from './helpers.js';
 import { createTestPinnedAgent, primeVettedAddresses } from './ssrf-test-helpers.js';
 
 afterEach(() => {
@@ -117,13 +125,13 @@ describe('SSRF protection', () => {
 
     const origin = await validatePublicApiBase('https://hold-pin.example');
     expect(lookup).toHaveBeenCalledTimes(1);
-    const hostname = holdPublicApiBasePin(origin);
-    expect(vettedAddressHoldCountForTests(hostname)).toBe(1);
+    const hold = holdPublicApiBasePin(origin, FAKE_ORG_UUID);
+    expect(vettedAddressHoldCountForTests(hold.hostname)).toBe(1);
 
     // Wall-clock TTL elapses between preflight and dial — held pin must still resolve.
     vi.advanceTimersByTime(VETTED_ADDRESS_TTL_MS + 1);
     const dialOk = await new Promise<{ err: Error | null; address?: string }>((resolve) => {
-      pinnedLookup(hostname, { all: false }, (error, address) => {
+      pinnedLookup(hold.hostname, { all: false }, (error, address) => {
         resolve({ err: error, address: typeof address === 'string' ? address : undefined });
       });
     });
@@ -131,14 +139,117 @@ describe('SSRF protection', () => {
     expect(dialOk.address).toBe('8.8.8.8');
     expect(lookup).toHaveBeenCalledTimes(1);
 
-    releasePublicApiBasePin(hostname);
-    expect(vettedAddressHoldCountForTests(hostname)).toBe(0);
+    releasePublicApiBasePin(hold);
+    expect(vettedAddressHoldCountForTests(hold.hostname)).toBe(0);
 
     // After release, the expired entry is reclaimable and dial fails closed.
     const dialFail = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
-      pinnedLookup(hostname, { all: true }, (error) => resolve(error));
+      pinnedLookup(hold.hostname, { all: true }, (error) => resolve(error));
     });
     expect(dialFail?.message).toMatch(/No vetted public address/);
+  });
+
+  it('throws preDispatch TracelessApiError when the pin is missing at hold time', async () => {
+    const lookup = vi
+      .spyOn(dnsPromises, 'lookup')
+      .mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+
+    const origin = await validatePublicApiBase('https://hold-miss.example');
+    expect(lookup).toHaveBeenCalledTimes(1);
+    // Simulate expiry/eviction between preflight and hold.
+    resetPublicAddressCache();
+
+    let caught: unknown;
+    try {
+      holdPublicApiBasePin(origin, FAKE_ORG_UUID);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TracelessApiError);
+    expect((caught as TracelessApiError).preDispatch).toBe(true);
+    expect((caught as Error).message).toMatch(/no pin for hold-miss\.example/i);
+  });
+
+  it('keeps held pins in a separate map so one tenant saturating cannot block another tenant validate', async () => {
+    vi.spyOn(dnsPromises, 'lookup').mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+
+    const orgA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const orgB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const holdsA: PinHold[] = [];
+
+    // Saturate org A's concurrent hold budget with distinct hostnames.
+    for (let i = 0; i < MAX_ORG_HELD_PINS; i += 1) {
+      const host = `sat-a-${i}.example`;
+      await validatePublicApiBase(`https://${host}`);
+      holdsA.push(holdPublicApiBasePin(`https://${host}`, orgA));
+    }
+    expect(orgHeldPinCountForTests(orgA)).toBe(MAX_ORG_HELD_PINS);
+    expect(heldPinMapSizeForTests()).toBe(MAX_ORG_HELD_PINS);
+
+    // Org A's next hold fails pre-dispatch (tenant-local only).
+    await validatePublicApiBase('https://sat-a-overflow.example');
+    let capped: unknown;
+    try {
+      holdPublicApiBasePin('https://sat-a-overflow.example', orgA);
+    } catch (err) {
+      capped = err;
+    }
+    expect(capped).toBeInstanceOf(TracelessApiError);
+    expect((capped as TracelessApiError).preDispatch).toBe(true);
+    expect((capped as Error).message).toMatch(/concurrent.*pin holds|organization/i);
+
+    // Fill the shared cache past capacity while A's pins remain held — eviction must
+    // still succeed because holds live outside the shared cache (WYREAI-2258).
+    for (let i = 0; i < MAX_VETTED_CACHE_ENTRIES + 5; i += 1) {
+      await validatePublicApiBase(`https://cache-churn-${i}.example`);
+    }
+    expect(vettedAddressCacheSize()).toBe(MAX_VETTED_CACHE_ENTRIES);
+
+    // Org B validates and holds a brand-new hostname despite A's saturation + cache churn.
+    await expect(validatePublicApiBase('https://org-b-new-host.example')).resolves.toBe(
+      'https://org-b-new-host.example',
+    );
+    const holdB = holdPublicApiBasePin('https://org-b-new-host.example', orgB);
+    expect(orgHeldPinCountForTests(orgB)).toBe(1);
+
+    // A's held pins still dial after the shared cache was churned.
+    const dialA = await new Promise<{ err: Error | null; address?: string }>((resolve) => {
+      pinnedLookup(holdsA[0].hostname, { all: false }, (error, address) => {
+        resolve({ err: error, address: typeof address === 'string' ? address : undefined });
+      });
+    });
+    expect(dialA.err).toBeNull();
+    expect(dialA.address).toBe('8.8.8.8');
+
+    releasePublicApiBasePin(holdB);
+    for (const h of holdsA) releasePublicApiBasePin(h);
+    expect(orgHeldPinCountForTests(orgA)).toBe(0);
+    expect(heldPinMapSizeForTests()).toBe(0);
+  });
+
+  it('does not let a full held-pin map block shared-cache validation for a new hostname', async () => {
+    vi.spyOn(dnsPromises, 'lookup').mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+
+    const holds: PinHold[] = [];
+    const orgsNeeded = Math.ceil(MAX_HELD_PIN_ENTRIES / MAX_ORG_HELD_PINS);
+    let hostIndex = 0;
+    for (let o = 0; o < orgsNeeded; o += 1) {
+      const org = `00000000-0000-4000-8000-${String(o).padStart(12, '0')}`;
+      for (let i = 0; i < MAX_ORG_HELD_PINS && hostIndex < MAX_HELD_PIN_ENTRIES; i += 1) {
+        const host = `held-full-${hostIndex}.example`;
+        hostIndex += 1;
+        await validatePublicApiBase(`https://${host}`);
+        holds.push(holdPublicApiBasePin(`https://${host}`, org));
+      }
+    }
+    expect(heldPinMapSizeForTests()).toBe(MAX_HELD_PIN_ENTRIES);
+
+    // Shared cache write path must not throw; new hostname validation succeeds.
+    await expect(validatePublicApiBase('https://after-held-full.example')).resolves.toBe(
+      'https://after-held-full.example',
+    );
+
+    for (const h of holds) releasePublicApiBasePin(h);
   });
 
   it('dials the pinned IP with correct SNI/Host and ignores DNS rebinding', async () => {

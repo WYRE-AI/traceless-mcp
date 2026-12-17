@@ -23,6 +23,7 @@ import {
   publicFetch,
   releasePublicApiBasePin,
   validatePublicApiBase,
+  type PinHold,
 } from './ssrf.js';
 import { VERSION } from './version.js';
 
@@ -184,7 +185,19 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
   }
 
   // Hold the preflight pin through connect so TTL/LRU cannot drop it mid-request.
-  const heldHostname = holdPublicApiBasePin(apiBase);
+  // Hold miss / per-org hold cap throw preDispatch TracelessApiError (no MFA burn).
+  let pinHold: PinHold;
+  try {
+    pinHold = holdPublicApiBasePin(apiBase, creds.orgUuid);
+  } catch (err) {
+    if (err instanceof TracelessApiError) {
+      if (!err.preDispatch) {
+        throw new TracelessApiError(err.message, err.status, { preDispatch: true });
+      }
+      throw err;
+    }
+    throw unreachableError(true);
+  }
   try {
     const url = buildUrl(apiBase, req.path);
     const bodyText = req.body === undefined ? '' : JSON.stringify(req.body);
@@ -274,7 +287,7 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
 
     return parsed ?? {};
   } finally {
-    releasePublicApiBasePin(heldHostname);
+    releasePublicApiBasePin(pinHold);
   }
 }
 
