@@ -298,6 +298,63 @@ const publicAgent = new Agent({
 });
 
 /**
+ * Close a per-request Agent without awaiting an unread body (WYREAI-2259).
+ * `Agent.close()` waits for in-flight requests; awaiting it in `publicFetch`'s
+ * finally deadlocks when the body is still buffered and unread.
+ */
+function closeAgentSoon(agent: Agent): void {
+  void agent.close().catch(() => undefined);
+}
+
+/**
+ * Return a Response whose body closes `agent` only after the stream is fully
+ * consumed, cancelled, or errors — so dial can return at headers without
+ * leaking the Agent.
+ */
+function responseWithAgentCleanup(res: Response, agent: Agent): Response {
+  const body = res.body;
+  if (!body) {
+    closeAgentSoon(agent);
+    return res;
+  }
+
+  let closed = false;
+  const closeAgent = (): void => {
+    if (closed) return;
+    closed = true;
+    closeAgentSoon(agent);
+  };
+
+  const reader = body.getReader();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          closeAgent();
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        closeAgent();
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      closeAgent();
+      return reader.cancel(reason);
+    },
+  });
+
+  return new Response(stream, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
+/**
  * Upstream fetch that always dials through a pinned lookup.
  * When `pin` is provided (the hold's address snapshot), a per-request Agent is
  * used so overlapping generations for the same hostname cannot steal each other's dial.
@@ -320,11 +377,14 @@ export async function publicFetch(
     },
   });
   try {
-    return (await undiciFetch(input, {
+    const res = (await undiciFetch(input, {
       ...(init as object),
       dispatcher: agent,
-    })) as unknown as Promise<Response>;
-  } finally {
-    await agent.close();
+    })) as unknown as Response;
+    // Do not await agent.close() here — that waits on the unread body (WYREAI-2259).
+    return responseWithAgentCleanup(res, agent);
+  } catch (err) {
+    closeAgentSoon(agent);
+    throw err;
   }
 }

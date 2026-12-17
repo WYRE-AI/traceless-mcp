@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { promises as dnsPromises } from 'node:dns';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer, type Server } from 'node:https';
 import type { TLSSocket } from 'node:tls';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,7 @@ import {
   MAX_ORG_HELD_PINS,
   MAX_VETTED_CACHE_ENTRIES,
   pinnedLookup,
+  publicFetch,
   releasePublicApiBasePin,
   resetPublicAddressCache,
   validatePublicApiBase,
@@ -413,6 +415,55 @@ describe('SSRF protection', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('publicFetch with a pin returns before a >256KB body is drained (WYREAI-2259)', async () => {
+    const bodyBytes = 300 * 1024;
+    const chunkSize = 8 * 1024;
+    const server = createHttpServer((_req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(bodyBytes),
+      });
+      let sent = 0;
+      const writeNext = (): void => {
+        if (sent >= bodyBytes) {
+          res.end();
+          return;
+        }
+        const n = Math.min(chunkSize, bodyBytes - sent);
+        const ok = res.write(Buffer.alloc(n, 0x61));
+        sent += n;
+        if (!ok) {
+          res.once('drain', writeNext);
+          return;
+        }
+        // Yield so the client can observe headers before the body finishes.
+        setImmediate(writeNext);
+      };
+      writeNext();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP address');
+    const { port } = address;
+
+    const pin = [{ address: '127.0.0.1', family: 4 as const }];
+    try {
+      const started = Date.now();
+      // With `await agent.close()` in finally, this hangs until the 30s abort
+      // because close waits on the unread body (WYREAI-2259).
+      const res = await publicFetch(`http://127.0.0.1:${port}/large`, { method: 'GET' }, pin);
+      const headerMs = Date.now() - started;
+      expect(headerMs).toBeLessThan(5_000);
+      expect(res.status).toBe(200);
+
+      const buf = Buffer.from(await res.arrayBuffer());
+      expect(buf.byteLength).toBe(bodyBytes);
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     }
   });
 });
