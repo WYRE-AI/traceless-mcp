@@ -10,7 +10,9 @@
  * - Org-budget capacity is reserved at admit so settlement cannot lose a failure
  *   when the org map is saturated with locked entries.
  * - Store is hard-capped and fails closed (never grows past the max).
- * - Active locks and in-flight reservations are never evicted.
+ * - Active locks, in-flight reservations, and unexpired failure history are
+ *   never evicted; at capacity the store fails closed instead of resetting
+ *   another org/challenge's counters.
  *
  * Process-local: deploy with maxReplicas=1 (enforced at HTTP startup) or ACK
  * a Conduit/shared equivalent. See README.
@@ -70,11 +72,21 @@ function isActivelyLocked(lockedUntil: number | undefined, now = Date.now()): bo
 }
 
 function challengeProtected(entry: ChallengeEntry, now = Date.now()): boolean {
-  return isActivelyLocked(entry.lockedUntil, now) || entry.reservations.size > 0;
+  // Unexpired failure counts must survive capacity pressure — never silently reset.
+  // Expired history is droppable (TTL elapsed); active locks / in-flight always stay.
+  return (
+    isActivelyLocked(entry.lockedUntil, now) ||
+    entry.reservations.size > 0 ||
+    (entry.failures > 0 && now < entry.expiresAt)
+  );
 }
 
 function orgProtected(entry: OrgBudgetEntry, now = Date.now()): boolean {
-  return isActivelyLocked(entry.lockedUntil, now) || entry.inFlight > 0;
+  return (
+    isActivelyLocked(entry.lockedUntil, now) ||
+    entry.inFlight > 0 ||
+    (entry.failures > 0 && now < entry.expiresAt)
+  );
 }
 
 function purgeExpiredChallenge(k: string, entry: ChallengeEntry, now = Date.now()): ChallengeEntry | undefined {
@@ -133,11 +145,30 @@ function orgCapMessage(): string {
   return 'MFA complete is temporarily unavailable for this organization: too many concurrent challenges or in-flight attempts. Retry later.';
 }
 
+function purgeExpiredChallengeCapacity(now = Date.now()): void {
+  for (const [candidate, entry] of challenges) {
+    if (now < entry.expiresAt) continue;
+    // TTL elapsed: drop unless an active lock or in-flight reservation remains.
+    if (isActivelyLocked(entry.lockedUntil, now) || entry.reservations.size > 0) continue;
+    challenges.delete(candidate);
+  }
+}
+
+function purgeExpiredOrgBudgetCapacity(now = Date.now()): void {
+  for (const [candidate, entry] of orgBudgets) {
+    if (now < entry.expiresAt) continue;
+    if (isActivelyLocked(entry.lockedUntil, now) || entry.inFlight > 0) continue;
+    orgBudgets.delete(candidate);
+  }
+}
+
 function ensureChallengeCapacity(): boolean {
+  const now = Date.now();
+  purgeExpiredChallengeCapacity(now);
   while (challenges.size >= MFA_LOCKOUT_MAX_ENTRIES) {
-    const now = Date.now();
     let victim: string | undefined;
     for (const [candidate, entry] of challenges) {
+      // Only idle, zero-failure, unlocked entries may be dropped.
       if (challengeProtected(entry, now)) continue;
       victim = candidate;
       break;
@@ -149,8 +180,9 @@ function ensureChallengeCapacity(): boolean {
 }
 
 function ensureOrgBudgetCapacity(): boolean {
+  const now = Date.now();
+  purgeExpiredOrgBudgetCapacity(now);
   while (orgBudgets.size >= MFA_ORG_BUDGET_MAX_ENTRIES) {
-    const now = Date.now();
     let victim: string | undefined;
     for (const [candidate, entry] of orgBudgets) {
       if (orgProtected(entry, now)) continue;

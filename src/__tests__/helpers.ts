@@ -36,6 +36,7 @@ export interface RecordedCall {
   headers: Record<string, string>;
   redirect: RequestRedirect | undefined;
   body: unknown;
+  signal: AbortSignal | undefined;
 }
 
 export type Route = (call: RecordedCall) => Response | undefined | Promise<Response | undefined>;
@@ -55,6 +56,7 @@ export function mockUpstream(routes: Route[] = []) {
       headers,
       redirect: init?.redirect,
       body: init?.body,
+      signal: init?.signal ?? undefined,
     };
     calls.push(call);
     for (const route of routes) {

@@ -101,9 +101,18 @@ describe('MFA complete lockout', () => {
     }
     expect(() => assertMfaCompleteAllowed('org-a', 'tx-keep')).toThrow(/locked/i);
 
+    let seeded = 0;
     for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 50; i += 1) {
-      seedMfaChallengeFailuresForTests(`org-flood-${i}`, `junk-${i}`, 1);
+      try {
+        seedMfaChallengeFailuresForTests(`org-flood-${i}`, `junk-${i}`, 1);
+        seeded += 1;
+      } catch {
+        break;
+      }
     }
+    expect(seeded).toBe(MFA_LOCKOUT_MAX_ENTRIES - 1);
+    expect(mfaLockoutSizeForTests()).toBe(MFA_LOCKOUT_MAX_ENTRIES);
+    expect(() => seedMfaChallengeFailuresForTests('org-flood-overflow', 'junk', 1)).toThrow(/capacity/i);
 
     expect(() => assertMfaCompleteAllowed('org-a', 'tx-keep')).toThrow(/locked/i);
     expect(() => admitMfaCompleteAttempt('org-a', 'tx-keep')).toThrow(/locked/i);
@@ -121,12 +130,19 @@ describe('MFA complete lockout', () => {
       admitMfaCompleteAttempt('org-fill', `inflight-${i}`);
     }
     expect(mfaLockoutSnapshotForTests('org-fill', 'inflight-0')?.inFlight).toBe(1);
-    // Fill the global store with unrelated unprotected entries; in-flight stay protected.
+    // Fill remaining global capacity with other orgs' failure history; refuse overflow.
+    let seeded = 0;
     for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 20; i += 1) {
-      seedMfaChallengeFailuresForTests(`org-other-${i}`, `junk-${i}`, 1);
+      try {
+        seedMfaChallengeFailuresForTests(`org-other-${i}`, `junk-${i}`, 1);
+        seeded += 1;
+      } catch {
+        break;
+      }
     }
+    expect(seeded).toBe(MFA_LOCKOUT_MAX_ENTRIES - MFA_ORG_MAX_IN_FLIGHT);
     expect(mfaLockoutSnapshotForTests('org-fill', 'inflight-0')?.inFlight).toBe(1);
-    expect(() => admitMfaCompleteAttempt('org-fill', 'one-more')).toThrow(/organization|concurrent/i);
+    expect(() => admitMfaCompleteAttempt('org-fill', 'one-more')).toThrow(/organization|concurrent|capacity/i);
   });
 
   it('caps challenge entries per org at 32 so one tenant cannot fill the global store', () => {
@@ -149,18 +165,14 @@ describe('MFA complete lockout', () => {
     expect(() => admitMfaCompleteAttempt('org-budget-inflight', 'blocked')).toThrow(/organization/i);
   });
 
-  it('org failed-attempt budget survives challenge-entry eviction floods', () => {
+  it('preserves unexpired failure history under capacity pressure (fails closed)', () => {
     for (let i = 0; i < MFA_MAX_FAILED_ATTEMPTS - 1; i += 1) {
       failAttempt('org-budget', 'tx-real');
     }
     expect(mfaLockoutSnapshotForTests('org-budget', 'tx-real')?.failures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
     expect(mfaOrgBudgetSnapshotForTests('org-budget')?.failures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
 
-    for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 10; i += 1) {
-      seedMfaChallengeFailuresForTests(`org-evict-${i}`, `junk-${i}`, 1);
-    }
-    expect(mfaOrgBudgetSnapshotForTests('org-budget')?.failures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
-
+    // Drive the org budget to lock using additional challenge keys before filling the store.
     const remaining = MFA_ORG_MAX_FAILED_ATTEMPTS - (MFA_MAX_FAILED_ATTEMPTS - 1);
     for (let i = 0; i < remaining; i += 1) {
       try {
@@ -169,13 +181,33 @@ describe('MFA complete lockout', () => {
         // final attempt may lock the org
       }
     }
+    const orgBeforeFlood = mfaOrgBudgetSnapshotForTests('org-budget');
+    expect(orgBeforeFlood?.locked).toBe(true);
+    expect(orgBeforeFlood!.failures).toBeGreaterThanOrEqual(MFA_ORG_MAX_FAILED_ATTEMPTS);
 
-    const org = mfaOrgBudgetSnapshotForTests('org-budget');
-    expect(org).toBeDefined();
-    expect(org!.failures).toBeGreaterThanOrEqual(MFA_ORG_MAX_FAILED_ATTEMPTS);
-    expect(org!.locked).toBe(true);
+    const keptChallengeFailures = mfaLockoutSnapshotForTests('org-budget', 'tx-real')?.failures;
+    expect(keptChallengeFailures).toBe(MFA_MAX_FAILED_ATTEMPTS - 1);
+
+    let seeded = 0;
+    for (let i = 0; i < MFA_LOCKOUT_MAX_ENTRIES + 10; i += 1) {
+      try {
+        seedMfaChallengeFailuresForTests(`org-fill-${i}`, `junk-${i}`, 1);
+        seeded += 1;
+      } catch {
+        break;
+      }
+    }
+    // org-budget already holds 1 + remaining challenge entries.
+    const reserved = 1 + remaining;
+    expect(seeded).toBe(MFA_LOCKOUT_MAX_ENTRIES - reserved);
+    expect(mfaLockoutSizeForTests()).toBe(MFA_LOCKOUT_MAX_ENTRIES);
+
+    // Capacity pressure must not erase unexpired challenge or org failure history.
+    expect(mfaLockoutSnapshotForTests('org-budget', 'tx-real')?.failures).toBe(keptChallengeFailures);
+    expect(mfaOrgBudgetSnapshotForTests('org-budget')?.failures).toBe(orgBeforeFlood!.failures);
+    expect(mfaOrgBudgetSnapshotForTests('org-budget')?.locked).toBe(true);
     expect(() => admitMfaCompleteAttempt('org-budget', 'tx-real')).toThrow(/organization/i);
-    expect(() => admitMfaCompleteAttempt('org-other', 'tx-1')).not.toThrow();
+    expect(() => admitMfaCompleteAttempt('org-other', 'tx-1')).toThrow(/capacity/i);
   });
 
   it('fails closed when every challenge entry is locked and the store is at capacity', () => {

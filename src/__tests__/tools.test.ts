@@ -370,14 +370,34 @@ describe('tool dispatch against mocked upstream', () => {
   it('counts caller abort after the request is sent as an MFA failure', async () => {
     __setSignRequestForTests(() => ({}));
     let fetchStarted = 0;
+    let abortedBranch = 0;
     mockUpstream([
-      always(async () => {
+      always(async (call) => {
         fetchStarted += 1;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-        return new Response(JSON.stringify({ message: 'Invalid PIN' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json' },
+        const signal = call.signal;
+        await new Promise<void>((resolve, reject) => {
+          if (!signal) {
+            reject(new Error('expected AbortSignal on upstream fetch'));
+            return;
+          }
+          if (signal.aborted) {
+            abortedBranch += 1;
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+            return;
+          }
+          const onAbort = (): void => {
+            clearTimeout(timer);
+            abortedBranch += 1;
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          // Long delay so a non-abort regression would return success=true (no failure count).
+          const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, 5_000);
+          signal.addEventListener('abort', onAbort, { once: true });
         });
+        return jsonResponse({ success: true, status: 'COMPLETE' });
       }),
     ]);
     const toolset = buildToolset(parseToolTiers(undefined));
@@ -392,7 +412,9 @@ describe('tool dispatch against mocked upstream', () => {
     await vi.waitFor(() => expect(fetchStarted).toBe(1));
     controller.abort();
     const res = await pending;
+    expect(abortedBranch).toBe(1);
     expect(res.isError).toBe(true);
+    expect(textOf(res)).toMatch(/timed out|unreachable/i);
     expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures).toBe(1);
     expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-abort')?.failures).toBe(1);
   });
