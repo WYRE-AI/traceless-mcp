@@ -4,11 +4,15 @@ import { CredentialError, type TracelessCredentials } from './types.js';
 /** Visible ASCII suitable for HTTP headers (no spaces / control chars). */
 const HEADER_SAFE = /^[\x21-\x7e]+$/;
 
-/** Accepts UUID and UUID-like org endpoint IDs (Rewst examples include hyphenated groups). */
-const ORG_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$|^[0-9a-zA-Z][0-9a-zA-Z._-]{7,127}$/;
+/**
+ * RFC 4122 UUID only (versions 1–5, variant 10xx).
+ * Rejects opaque tokens so hold/MFA caps cannot be rotated via forged org ids.
+ */
+const ORG_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export const MAX_SECRET_LENGTH = 8192;
-export const MAX_ORG_UUID_LENGTH = 128;
+export const MAX_ORG_UUID_LENGTH = 36;
 
 /**
  * Validate and normalize the Traceless API base URL.
@@ -47,9 +51,16 @@ export function validateApiBase(raw: string): string {
 export function validateOrgUuid(raw: string): string {
   const orgUuid = raw.trim();
   if (!orgUuid) throw new CredentialError('Traceless Organization UUID is required.');
-  if (orgUuid.length > MAX_ORG_UUID_LENGTH) throw new CredentialError('Traceless Organization UUID is too long.');
-  if (!ORG_UUID_RE.test(orgUuid)) throw new CredentialError('Traceless Organization UUID has an invalid shape.');
-  return orgUuid;
+  if (orgUuid.length > MAX_ORG_UUID_LENGTH) {
+    throw new CredentialError('Traceless Organization UUID is too long.', { statusCode: 400 });
+  }
+  if (!ORG_UUID_RE.test(orgUuid)) {
+    throw new CredentialError(
+      'Traceless Organization UUID must be an RFC 4122 UUID.',
+      { statusCode: 400 },
+    );
+  }
+  return orgUuid.toLowerCase();
 }
 
 export function validateSigningSecret(raw: string): string {

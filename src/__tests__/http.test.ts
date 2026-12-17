@@ -226,6 +226,17 @@ describe('HTTP /health and /mcp', () => {
     expect(await res.text()).toMatch(/X-Traceless-Api-Base/);
   });
 
+  it('rejects non-RFC-4122 X-Traceless-Org-Uuid with HTTP 400', async () => {
+    const port = await listen();
+    const res = await post(port, listTools, {
+      'x-gateway-s2s': mint(FAKE_S2S_SECRET),
+      ...gatewayHeaders,
+      'x-traceless-org-uuid': 'not-a-real-uuid-token',
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toMatch(/RFC 4122/i);
+  });
+
   it('lists tools when S2S + gateway credentials are valid', async () => {
     const port = await listen();
     const res = await post(port, listTools, {

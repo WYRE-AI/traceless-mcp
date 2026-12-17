@@ -33,4 +33,19 @@ describe('credential validation', () => {
   it('rejects empty org uuid', () => {
     expect(() => validateOrgUuid('')).toThrow(/required/i);
   });
+
+  it('accepts only RFC 4122 UUIDs and normalises to lowercase', () => {
+    expect(validateOrgUuid('AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA')).toBe(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    );
+    expect(() => validateOrgUuid('not-a-uuid-token-at-all')).toThrow(/RFC 4122/i);
+    expect(() => validateOrgUuid('11111111-2222-6333-8444-555555555555')).toThrow(/RFC 4122/i); // version 6
+    expect(() => validateOrgUuid('11111111-2222-4333-c444-555555555555')).toThrow(/RFC 4122/i); // bad variant
+    try {
+      validateOrgUuid('opaque-org-token-xxxxxxxx');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CredentialError);
+      expect((err as CredentialError).statusCode).toBe(400);
+    }
+  });
 });

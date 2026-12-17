@@ -18,7 +18,18 @@ export interface TracelessCredentials {
 export class ArgumentError extends Error {}
 
 /** Credentials missing or malformed. Messages never contain secrets. */
-export class CredentialError extends Error {}
+export class CredentialError extends Error {
+  /**
+   * Preferred HTTP status when surfaced on the gateway path.
+   * Invalid org UUID shape uses 400 (pre-dispatch client error).
+   */
+  readonly statusCode?: number;
+
+  constructor(message: string, options?: { statusCode?: number }) {
+    super(message);
+    this.statusCode = options?.statusCode;
+  }
+}
 
 /** Any non-2xx, redirect, oversized, malformed, or unreachable upstream response. */
 export class TracelessApiError extends Error {

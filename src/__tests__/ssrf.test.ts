@@ -10,6 +10,7 @@ import { fetch as undiciFetch } from 'undici';
 import { CredentialError, TracelessApiError } from '../types.js';
 import {
   holdPublicApiBasePin,
+  inFlightDnsLookupCountForTests,
   isUnsafeAddress,
   MAX_HELD_PIN_ENTRIES,
   MAX_ORG_HELD_PINS,
@@ -147,6 +148,85 @@ describe('SSRF protection', () => {
       pinnedLookup(hold.hostname, { all: true }, (error) => resolve(error));
     });
     expect(dialFail?.message).toMatch(/No vetted public address/);
+  });
+
+  it('single-flights concurrent DNS lookups for the same hostname', async () => {
+    let release!: (value: { address: string; family: number }[]) => void;
+    const pending = new Promise<{ address: string; family: number }[]>((resolve) => {
+      release = resolve;
+    });
+    const lookup = vi.spyOn(dnsPromises, 'lookup').mockImplementation(() => pending as never);
+
+    const a = validatePublicApiBase('https://single-flight.example');
+    const b = validatePublicApiBase('https://single-flight.example');
+    await Promise.resolve();
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(inFlightDnsLookupCountForTests()).toBe(1);
+
+    release([{ address: '8.8.8.8', family: 4 }]);
+    await expect(Promise.all([a, b])).resolves.toEqual([
+      'https://single-flight.example',
+      'https://single-flight.example',
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(inFlightDnsLookupCountForTests()).toBe(0);
+  });
+
+  it('abandons an in-flight DNS lookup when waiters abort so a late result does not populate the cache', async () => {
+    let releaseDns!: (value: { address: string; family: number }[]) => void;
+    const pending = new Promise<{ address: string; family: number }[]>((resolve) => {
+      releaseDns = resolve;
+    });
+    const lookup = vi.spyOn(dnsPromises, 'lookup').mockImplementation(() => pending as never);
+
+    const ac = new AbortController();
+    const abandoned = validatePublicApiBase('https://abandon-dns.example', ac.signal);
+    await Promise.resolve();
+    expect(inFlightDnsLookupCountForTests()).toBe(1);
+    ac.abort();
+    await expect(abandoned).rejects.toThrow(/aborted/i);
+    expect(inFlightDnsLookupCountForTests()).toBe(0);
+
+    // Late DNS completion must not write the shared cache.
+    releaseDns([{ address: '8.8.8.8', family: 4 }]);
+    await Promise.resolve();
+    expect(vettedAddressCacheSize()).toBe(0);
+
+    // A later validate starts a fresh lookup.
+    lookup.mockResolvedValue([{ address: '1.1.1.1', family: 4 }] as never);
+    await expect(validatePublicApiBase('https://abandon-dns.example')).resolves.toBe(
+      'https://abandon-dns.example',
+    );
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-validates after TTL even while an older hold is still in flight (no stale reuse)', async () => {
+    vi.useFakeTimers();
+    const lookup = vi
+      .spyOn(dnsPromises, 'lookup')
+      .mockResolvedValueOnce([{ address: '8.8.8.8', family: 4 }] as never)
+      .mockResolvedValueOnce([{ address: '1.1.1.1', family: 4 }] as never);
+
+    await validatePublicApiBase('https://ttl-reuse.example');
+    const oldHold = holdPublicApiBasePin('https://ttl-reuse.example', FAKE_ORG_UUID);
+    expect(oldHold.addresses[0].address).toBe('8.8.8.8');
+
+    vi.advanceTimersByTime(VETTED_ADDRESS_TTL_MS + 1);
+    // Preflight must not reuse the held snapshot past TTL.
+    await expect(validatePublicApiBase('https://ttl-reuse.example')).resolves.toBe(
+      'https://ttl-reuse.example',
+    );
+    expect(lookup).toHaveBeenCalledTimes(2);
+
+    const newHold = holdPublicApiBasePin('https://ttl-reuse.example', FAKE_ORG_UUID);
+    expect(newHold.addresses[0].address).toBe('1.1.1.1');
+    expect(newHold.generationId).not.toBe(oldHold.generationId);
+    // Older in-flight hold keeps its original pin.
+    expect(oldHold.addresses[0].address).toBe('8.8.8.8');
+    expect(vettedAddressHoldCountForTests('ttl-reuse.example')).toBe(2);
+
+    releasePublicApiBasePin(oldHold);
+    releasePublicApiBasePin(newHold);
   });
 
   it('throws preDispatch TracelessApiError when the pin is missing at hold time', async () => {

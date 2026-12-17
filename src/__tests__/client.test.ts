@@ -10,7 +10,7 @@ import {
   tracelessRequest,
 } from '../client.js';
 import { __setSignRequestForTests, SigningNotConfiguredError } from '../signing.js';
-import { isLocalPinRefusal, resetPublicAddressCache } from '../ssrf.js';
+import { inFlightDnsLookupCountForTests, isLocalPinRefusal, resetPublicAddressCache } from '../ssrf.js';
 import { ArgumentError, TracelessApiError } from '../types.js';
 import { FAKE_API_BASE, FAKE_CREDS, FAKE_ORG_UUID, jsonResponse, mockUpstream } from './helpers.js';
 
@@ -68,13 +68,12 @@ describe('tracelessRequest DNS timeout', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('observes DNS rejection when the abort signal is already aborted', async () => {
+  it('fails closed when the abort signal is already aborted without starting DNS', async () => {
     resetPublicAddressCache();
-    let rejectDns!: (err: Error) => void;
-    vi.spyOn(dnsPromises, 'lookup').mockImplementation(
+    const lookup = vi.spyOn(dnsPromises, 'lookup').mockImplementation(
       () =>
-        new Promise((_resolve, reject) => {
-          rejectDns = reject;
+        new Promise(() => {
+          /* must not run */
         }) as Promise<never>,
     );
     const controller = new AbortController();
@@ -88,9 +87,8 @@ describe('tracelessRequest DNS timeout', () => {
         ),
     );
     await expect(pending).rejects.toBeInstanceOf(TracelessApiError);
-    // Late DNS rejection must be observed (no unhandled rejection / process crash).
-    rejectDns(new Error('late DNS failure'));
-    await new Promise((r) => setImmediate(r));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(inFlightDnsLookupCountForTests()).toBe(0);
   });
 });
 
@@ -118,6 +116,51 @@ describe('tracelessRequest local pin refusal', () => {
     expect(caught).toBeInstanceOf(TracelessApiError);
     expect((caught as TracelessApiError).preDispatch).toBe(true);
     expect((caught as Error).message).toMatch(/pin is unavailable|not sent/i);
+  });
+
+  it('classifies a pin refusal nested in cause as preDispatch', async () => {
+    __setSignRequestForTests(() => ({}));
+    const pinMiss = Object.assign(new Error('No vetted public address is available for expired.example'), {
+      code: 'ENOTFOUND',
+    });
+    mockUpstream([
+      () => {
+        throw new TypeError('fetch failed', { cause: pinMiss });
+      },
+    ]);
+
+    let caught: unknown;
+    try {
+      await runWithCredentials(FAKE_CREDS, () =>
+        tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx-pin-nested` }),
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TracelessApiError);
+    expect((caught as TracelessApiError).preDispatch).toBe(true);
+  });
+
+  it('does not classify an unrelated network error as preDispatch', async () => {
+    __setSignRequestForTests(() => ({}));
+    mockUpstream([
+      () => {
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+        });
+      },
+    ]);
+
+    let caught: unknown;
+    try {
+      await runWithCredentials(FAKE_CREDS, () =>
+        tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx-net` }),
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TracelessApiError);
+    expect((caught as TracelessApiError).preDispatch).toBe(false);
   });
 });
 

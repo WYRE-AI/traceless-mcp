@@ -172,7 +172,8 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
   // Failures here are pre-dispatch (request not sent) so MFA lockout releases them.
   let apiBase: string;
   try {
-    apiBase = await withAbortSignal(signal, validatePublicApiBase(creds.apiBase), true);
+    // Pass the same signal into validate so abandoned DNS single-flights clean up.
+    apiBase = await withAbortSignal(signal, validatePublicApiBase(creds.apiBase, signal), true);
   } catch (err) {
     if (err instanceof TracelessApiError) {
       if (!err.preDispatch) {
@@ -226,13 +227,17 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
     // except a definite local pin/connect refusal (request never left the host).
     let res: Response;
     try {
-      res = await publicFetch(url, {
-        method: req.method,
-        headers,
-        body: bodyText || undefined,
-        redirect: 'manual',
-        signal,
-      });
+      res = await publicFetch(
+        url,
+        {
+          method: req.method,
+          headers,
+          body: bodyText || undefined,
+          redirect: 'manual',
+          signal,
+        },
+        pinHold.addresses,
+      );
     } catch (err) {
       if (err instanceof TracelessApiError) throw err;
       if (isLocalPinRefusal(err)) {

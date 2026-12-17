@@ -17,7 +17,7 @@ import { credentialsFromEnv, validateCredentials } from './credentials.js';
 import { verifyS2sHeader, S2S_HEADER } from './s2s-verify.js';
 import { createServer } from './server.js';
 import { getDefaultToolset, toolsetForTiers } from './tools/index.js';
-import type { TracelessCredentials } from './types.js';
+import { CredentialError, type TracelessCredentials } from './types.js';
 import { logger } from './utils/logger.js';
 
 /**
@@ -233,7 +233,9 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 
 /** Gateway mode: credentials come only from this request's headers. */
-function gatewayCredentials(req: IncomingMessage): TracelessCredentials | { missing: string[] } | { invalid: string } {
+function gatewayCredentials(
+  req: IncomingMessage,
+): TracelessCredentials | { missing: string[] } | { invalid: string; status: number } {
   const orgUuid = headerValue(req.headers[ORG_UUID_HEADER]);
   const signingSecret = headerValue(req.headers[SIGNING_SECRET_HEADER]);
   const apiBase = headerValue(req.headers[API_BASE_HEADER]);
@@ -245,7 +247,9 @@ function gatewayCredentials(req: IncomingMessage): TracelessCredentials | { miss
   try {
     return validateCredentials({ orgUuid: orgUuid!, signingSecret: signingSecret!, apiBase: apiBase! });
   } catch (err) {
-    return { invalid: (err as Error).message };
+    const status =
+      err instanceof CredentialError && err.statusCode === 400 ? 400 : 401;
+    return { invalid: (err as Error).message, status };
   }
 }
 
@@ -329,7 +333,9 @@ export async function startHttpServer(config: HttpConfig = resolveHttpConfig()):
           return;
         }
         if ('invalid' in creds) {
-          sendJson(res, 401, { error: `Unauthorized: ${creds.invalid}` });
+          const status = creds.status === 400 ? 400 : 401;
+          const label = status === 400 ? 'Bad request' : 'Unauthorized';
+          sendJson(res, status, { error: `${label}: ${creds.invalid}` });
           return;
         }
         await runWithCredentials(creds, handle);

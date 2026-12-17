@@ -4,6 +4,7 @@
  * - every resolved address must be public
  * - undici dial-time lookup returns only the vetted pin (DNS-rebinding safe)
  * - cache is size-bounded and TTL-expired
+ * - DNS lookups are single-flight per hostname; abandoned waiters clean up
  */
 import { promises as dnsPromises, type LookupAddress } from 'node:dns';
 import { isIP, type LookupFunction } from 'node:net';
@@ -15,6 +16,7 @@ import {
   MAX_HELD_PIN_ENTRIES,
   MAX_ORG_HELD_PINS,
   MAX_VETTED_CACHE_ENTRIES,
+  readFreshVettedAddressCache,
   readVettedAddressCache,
   releaseVettedAddress,
   resetVettedAddressCache,
@@ -90,14 +92,117 @@ async function resolveHostname(hostname: string): Promise<VettedAddress[]> {
   return addresses;
 }
 
+interface DnsFlight {
+  promise: Promise<VettedAddress[]>;
+  waiters: number;
+  /** Set when every waiter left before settle; result must not populate the cache. */
+  abandoned: boolean;
+}
+
+const dnsFlights = new Map<string, DnsFlight>();
+
+function abortError(): Error {
+  const err = new Error('The Traceless API host lookup was aborted.');
+  (err as NodeJS.ErrnoException).code = 'ABORT_ERR';
+  return err;
+}
+
+/**
+ * Single-flight DNS: concurrent validates for one hostname share one lookup.
+ * When the last waiter abandons (abort/timeout) before settle, the flight is
+ * dropped so a later caller starts a fresh lookup and a late result is ignored.
+ */
+async function resolveHostnameSingleFlight(hostname: string, signal?: AbortSignal): Promise<VettedAddress[]> {
+  const family = isIP(hostname);
+  if (family === 4 || family === 6) {
+    // Literals skip DNS but still populate the shared cache for hold/dial.
+    const addresses = await resolveHostname(hostname);
+    writeVettedAddressCache(hostname, addresses);
+    return addresses;
+  }
+
+  if (signal?.aborted) throw abortError();
+
+  let existing = dnsFlights.get(hostname);
+  if (!existing || existing.abandoned) {
+    let settle!: (value: VettedAddress[]) => void;
+    let fail!: (reason: unknown) => void;
+    const promise = new Promise<VettedAddress[]>((resolve, reject) => {
+      settle = resolve;
+      fail = reject;
+    });
+    const created: DnsFlight = { promise, waiters: 0, abandoned: false };
+    dnsFlights.set(hostname, created);
+    existing = created;
+
+    void resolveHostname(hostname).then(
+      (addresses) => {
+        const current = dnsFlights.get(hostname);
+        if (current !== created || created.abandoned) {
+          if (current === created) dnsFlights.delete(hostname);
+          return;
+        }
+        writeVettedAddressCache(hostname, addresses);
+        dnsFlights.delete(hostname);
+        settle(addresses);
+      },
+      (err: unknown) => {
+        const current = dnsFlights.get(hostname);
+        if (current === created) dnsFlights.delete(hostname);
+        if (!created.abandoned) fail(err);
+      },
+    );
+  }
+
+  const flight = existing;
+  flight.waiters += 1;
+
+  try {
+    if (signal) {
+      if (signal.aborted) throw abortError();
+      return await new Promise<VettedAddress[]>((resolve, reject) => {
+        const abort = (): void => {
+          signal.removeEventListener('abort', abort);
+          reject(abortError());
+        };
+        signal.addEventListener('abort', abort, { once: true });
+        flight.promise.then(
+          (value) => {
+            signal.removeEventListener('abort', abort);
+            resolve(value);
+          },
+          (err: unknown) => {
+            signal.removeEventListener('abort', abort);
+            reject(err);
+          },
+        );
+      });
+    }
+    return await flight.promise;
+  } finally {
+    flight.waiters -= 1;
+    // Last waiter left while lookup still pending: drop the flight so a late
+    // DNS result cannot populate the cache and a new caller starts fresh.
+    if (flight.waiters <= 0 && dnsFlights.get(hostname) === flight) {
+      flight.abandoned = true;
+      dnsFlights.delete(hostname);
+    }
+  }
+}
+
+/** Test-only: how many hostnames currently have a shared in-flight DNS lookup. */
+export function inFlightDnsLookupCountForTests(): number {
+  return dnsFlights.size;
+}
+
 /** Resolve, validate, and pin a Traceless API origin for outbound calls. */
-export async function validatePublicApiBase(raw: string): Promise<string> {
+export async function validatePublicApiBase(raw: string, signal?: AbortSignal): Promise<string> {
   const base = validateApiBase(raw);
   const hostname = normalizeHostname(new URL(base).hostname);
-  const cached = readVettedAddressCache(hostname);
+  // Preflight never reuses a held (possibly stale) snapshot — only a fresh TTL cache hit.
+  const cached = readFreshVettedAddressCache(hostname);
   if (cached?.length) return base;
-  const addresses = await resolveHostname(hostname);
-  writeVettedAddressCache(hostname, addresses);
+  await resolveHostnameSingleFlight(hostname, signal);
   return base;
 }
 
@@ -141,6 +246,7 @@ export function isLocalPinRefusal(err: unknown): boolean {
 
 export function resetPublicAddressCache(): void {
   resetVettedAddressCache();
+  dnsFlights.clear();
 }
 
 /**
@@ -167,16 +273,58 @@ export const pinnedLookup: LookupFunction = (hostname, options, callback) => {
   callback(null, addresses[0].address, addresses[0].family);
 };
 
+function lookupFromPin(pin: readonly VettedAddress[]): LookupFunction {
+  return (hostname, options, callback) => {
+    const host = normalizeHostname(hostname);
+    if (!pin.length) {
+      const err = Object.assign(new Error(`No vetted public address is available for ${host}`), {
+        code: 'ENOTFOUND',
+      }) as NodeJS.ErrnoException;
+      callback(err, options.all ? ([] as LookupAddress[]) : '', 0);
+      return;
+    }
+    if (options.all) {
+      callback(null, pin as LookupAddress[]);
+      return;
+    }
+    callback(null, pin[0].address, pin[0].family);
+  };
+}
+
 const publicAgent = new Agent({
   connect: {
     lookup: pinnedLookup,
   },
 });
 
-/** Upstream fetch that always dials through the pinned publicAgent (undici fetch). */
-export function publicFetch(input: string | URL, init?: RequestInit): Promise<Response> {
-  return undiciFetch(input, {
-    ...(init as object),
-    dispatcher: publicAgent,
-  }) as unknown as Promise<Response>;
+/**
+ * Upstream fetch that always dials through a pinned lookup.
+ * When `pin` is provided (the hold's address snapshot), a per-request Agent is
+ * used so overlapping generations for the same hostname cannot steal each other's dial.
+ */
+export async function publicFetch(
+  input: string | URL,
+  init?: RequestInit,
+  pin?: readonly VettedAddress[],
+): Promise<Response> {
+  if (!pin?.length) {
+    return undiciFetch(input, {
+      ...(init as object),
+      dispatcher: publicAgent,
+    }) as unknown as Promise<Response>;
+  }
+
+  const agent = new Agent({
+    connect: {
+      lookup: lookupFromPin(pin),
+    },
+  });
+  try {
+    return (await undiciFetch(input, {
+      ...(init as object),
+      dispatcher: agent,
+    })) as unknown as Promise<Response>;
+  } finally {
+    await agent.close();
+  }
 }
