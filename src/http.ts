@@ -138,7 +138,10 @@ export function resolveHttpConfig(env: NodeJS.ProcessEnv = process.env): HttpCon
   }
 
   try {
-    assertMfaLockoutReplicaConfig(env);
+    // Waive replica declaration only for insecure loopback (no S2S + loopback bind).
+    assertMfaLockoutReplicaConfig(env, {
+      insecureLoopback: !secret && isLoopbackHost(host),
+    });
   } catch (err) {
     throw new StartupError((err as Error).message);
   }

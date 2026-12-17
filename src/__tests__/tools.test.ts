@@ -313,6 +313,28 @@ describe('tool dispatch against mocked upstream', () => {
     expect(vendorCalls).toBe(MFA_MAX_FAILED_ATTEMPTS);
   });
 
+  it('does not count dial-time local pin refusal toward MFA lockout', async () => {
+    __setSignRequestForTests(() => ({}));
+    const pinMiss = Object.assign(new Error('No vetted public address is available for 8.8.8.8'), {
+      code: 'ENOTFOUND',
+    });
+    mockUpstream([
+      always(() => {
+        throw pinMiss;
+      }),
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    for (let i = 0; i < 5; i += 1) {
+      const res = await runWithCredentials(FAKE_CREDS, () =>
+        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-pin-miss', mfa_pin: '444444' }),
+      );
+      expect(res.isError).toBe(true);
+      expect(textOf(res)).toMatch(/pin is unavailable|not sent/i);
+    }
+    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-pin-miss')).toBeUndefined();
+    expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures ?? 0).toBe(0);
+  });
+
   it('does not count confirmed 401/403 credential failures toward MFA lockout', async () => {
     __setSignRequestForTests(() => ({}));
     mockUpstream([

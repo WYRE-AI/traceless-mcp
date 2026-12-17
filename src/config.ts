@@ -106,10 +106,19 @@ export const MULTI_REPLICA_ACK_ENV = 'TRACELESS_MULTI_REPLICA_ACK';
 /**
  * Fails closed unless the operator declares maxReplicas=1 or acknowledges a
  * multi-replica deployment with an external MFA complete rate limit.
- * Skipped when MCP_ALLOW_INSECURE_DEV=1 (loopback local development).
+ *
+ * `MCP_ALLOW_INSECURE_DEV=1` waives the declaration only for true loopback
+ * insecure mode (no real S2S secret and a loopback bind). Callers must pass
+ * `insecureLoopback: true` only after resolving that path; a real S2S secret
+ * or non-loopback bind never waives.
  */
-export function assertMfaLockoutReplicaConfig(env: NodeJS.ProcessEnv = process.env): void {
-  if ((env.MCP_ALLOW_INSECURE_DEV ?? '').trim() === '1') return;
+export function assertMfaLockoutReplicaConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { insecureLoopback?: boolean },
+): void {
+  if (options?.insecureLoopback === true && (env.MCP_ALLOW_INSECURE_DEV ?? '').trim() === '1') {
+    return;
+  }
   if ((env[MULTI_REPLICA_ACK_ENV] ?? '').trim() === '1') return;
   const raw = (env[MAX_REPLICAS_ENV] ?? '').trim();
   if (raw === '1') return;

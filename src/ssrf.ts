@@ -11,8 +11,10 @@ import { Agent, fetch as undiciFetch } from 'undici';
 import Address from 'ipaddr.js';
 import { validateApiBase } from './credentials.js';
 import {
+  holdVettedAddress,
   MAX_VETTED_CACHE_ENTRIES,
   readVettedAddressCache,
+  releaseVettedAddress,
   resetVettedAddressCache,
   VETTED_ADDRESS_TTL_MS,
   vettedAddressCacheSize,
@@ -23,7 +25,9 @@ import { CredentialError } from './types.js';
 
 export type { VettedAddress } from './ssrf-types.js';
 export {
+  holdVettedAddress,
   MAX_VETTED_CACHE_ENTRIES,
+  releaseVettedAddress,
   VETTED_ADDRESS_TTL_MS,
   vettedAddressCacheSize,
 } from './ssrf-cache.js';
@@ -89,6 +93,44 @@ export async function validatePublicApiBase(raw: string): Promise<string> {
   const addresses = await resolveHostname(hostname);
   writeVettedAddressCache(hostname, addresses);
   return base;
+}
+
+/**
+ * Hold the preflight pin through dial/connect. Caller must release in a finally
+ * so TTL/eviction cannot drop the pin between validatePublicApiBase and connect.
+ */
+export function holdPublicApiBasePin(apiBase: string): string {
+  const hostname = normalizeHostname(new URL(apiBase).hostname);
+  holdVettedAddress(hostname);
+  return hostname;
+}
+
+export function releasePublicApiBasePin(hostname: string): void {
+  releaseVettedAddress(hostname);
+}
+
+/** True when undici/connect failed because the local SSRF pin was missing. */
+export function isLocalPinRefusal(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [err];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    const e = cur as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+    if (
+      e.code === 'ENOTFOUND' &&
+      typeof e.message === 'string' &&
+      /No vetted public address/i.test(e.message)
+    ) {
+      return true;
+    }
+    if (e.cause) stack.push(e.cause);
+    if (Array.isArray(e.errors)) {
+      for (const nested of e.errors) stack.push(nested);
+    }
+  }
+  return false;
 }
 
 export function resetPublicAddressCache(): void {

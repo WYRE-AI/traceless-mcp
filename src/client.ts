@@ -17,7 +17,13 @@ import {
 import { credentialsFromEnv } from './credentials.js';
 import { signRequest, SigningNotConfiguredError } from './signing.js';
 import { ArgumentError, CredentialError, TracelessApiError, type TracelessCredentials } from './types.js';
-import { publicFetch, validatePublicApiBase } from './ssrf.js';
+import {
+  holdPublicApiBasePin,
+  isLocalPinRefusal,
+  publicFetch,
+  releasePublicApiBasePin,
+  validatePublicApiBase,
+} from './ssrf.js';
 import { VERSION } from './version.js';
 
 const credentialStore = new AsyncLocalStorage<TracelessCredentials>();
@@ -177,85 +183,99 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
     throw unreachableError(true);
   }
 
-  const url = buildUrl(apiBase, req.path);
-  const bodyText = req.body === undefined ? '' : JSON.stringify(req.body);
-
-  let signedHeaders: Record<string, string>;
+  // Hold the preflight pin through connect so TTL/LRU cannot drop it mid-request.
+  const heldHostname = holdPublicApiBasePin(apiBase);
   try {
-    signedHeaders = signRequest({
-      method: req.method,
-      url: url.toString(),
-      body: bodyText,
-      signingSecret: creds.signingSecret,
-    });
-  } catch (err) {
-    if (err instanceof SigningNotConfiguredError) throw err;
-    throw new TracelessApiError('Failed to sign the Traceless API request.', undefined, { preDispatch: true });
-  }
+    const url = buildUrl(apiBase, req.path);
+    const bodyText = req.body === undefined ? '' : JSON.stringify(req.body);
 
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'User-Agent': `traceless-mcp/${VERSION}`,
-    ...signedHeaders,
-  };
-  if (bodyText) headers['Content-Type'] = 'application/json';
-
-  // From here the request is considered dispatched: abort/timeout counts toward MFA lockout.
-  let res: Response;
-  try {
-    res = await publicFetch(url, {
-      method: req.method,
-      headers,
-      body: bodyText || undefined,
-      redirect: 'manual',
-      signal,
-    });
-  } catch (err) {
-    if (err instanceof TracelessApiError) throw err;
-    throw unreachableError(false);
-  }
-
-  if (res.status >= 300 && res.status < 400) {
-    const redirectStatus = res.status;
+    let signedHeaders: Record<string, string>;
     try {
-      await res.body?.cancel();
-    } catch {
-      // Body may already be errored; still report the redirect status.
+      signedHeaders = signRequest({
+        method: req.method,
+        url: url.toString(),
+        body: bodyText,
+        signingSecret: creds.signingSecret,
+      });
+    } catch (err) {
+      if (err instanceof SigningNotConfiguredError) throw err;
+      throw new TracelessApiError('Failed to sign the Traceless API request.', undefined, { preDispatch: true });
     }
-    throw new TracelessApiError(`Traceless API returned unexpected redirect (${redirectStatus}).`, redirectStatus);
-  }
 
-  let text: string;
-  try {
-    text = await readBody(res);
-  } catch (err) {
-    if (err instanceof TracelessApiError) throw err;
-    throw new TracelessApiError('Failed to read the Traceless API response.', res.status);
-  }
-  let parsed: unknown = undefined;
-  if (text) {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'User-Agent': `traceless-mcp/${VERSION}`,
+      ...signedHeaders,
+    };
+    if (bodyText) headers['Content-Type'] = 'application/json';
+
+    // After publicFetch is invoked, abort/timeout counts toward MFA lockout —
+    // except a definite local pin/connect refusal (request never left the host).
+    let res: Response;
     try {
-      parsed = JSON.parse(text) as unknown;
-    } catch {
-      throw new TracelessApiError('Traceless API returned a non-JSON body.', res.status);
+      res = await publicFetch(url, {
+        method: req.method,
+        headers,
+        body: bodyText || undefined,
+        redirect: 'manual',
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof TracelessApiError) throw err;
+      if (isLocalPinRefusal(err)) {
+        throw new TracelessApiError(
+          'The Traceless API host pin is unavailable; the request was not sent.',
+          undefined,
+          { preDispatch: true },
+        );
+      }
+      throw unreachableError(false);
     }
-  }
 
-  if (res.status === 401 || res.status === 403) {
-    throw new TracelessApiError('Traceless API rejected the credentials.', res.status);
-  }
-  if (!res.ok) {
-    const vendorMessage =
-      parsed && typeof parsed === 'object' && parsed !== null && 'message' in parsed && typeof (parsed as { message: unknown }).message === 'string'
-        ? (parsed as { message: string }).message
-        : undefined;
-    const message = vendorMessage
-      ? `${vendorMessage} (HTTP ${res.status})`
-      : `Traceless API error (${res.status}).`;
-    throw new TracelessApiError(message, res.status);
-  }
+    if (res.status >= 300 && res.status < 400) {
+      const redirectStatus = res.status;
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Body may already be errored; still report the redirect status.
+      }
+      throw new TracelessApiError(`Traceless API returned unexpected redirect (${redirectStatus}).`, redirectStatus);
+    }
 
-  return parsed ?? {};
+    let text: string;
+    try {
+      text = await readBody(res);
+    } catch (err) {
+      if (err instanceof TracelessApiError) throw err;
+      throw new TracelessApiError('Failed to read the Traceless API response.', res.status);
+    }
+    let parsed: unknown = undefined;
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        throw new TracelessApiError('Traceless API returned a non-JSON body.', res.status);
+      }
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      throw new TracelessApiError('Traceless API rejected the credentials.', res.status);
+    }
+    if (!res.ok) {
+      const vendorMessage =
+        parsed && typeof parsed === 'object' && parsed !== null && 'message' in parsed && typeof (parsed as { message: unknown }).message === 'string'
+          ? (parsed as { message: string }).message
+          : undefined;
+      const message = vendorMessage
+        ? `${vendorMessage} (HTTP ${res.status})`
+        : `Traceless API error (${res.status}).`;
+      throw new TracelessApiError(message, res.status);
+    }
+
+    return parsed ?? {};
+  } finally {
+    releasePublicApiBasePin(heldHostname);
+  }
 }
 
 /** Convenience wrappers used by tools. */

@@ -144,6 +144,43 @@ describe('resolveHttpConfig (startup fails closed)', () => {
     });
     expect(cfg.host).toBe('127.0.0.1');
   });
+
+  it('does not waive replica declaration when MCP_ALLOW_INSECURE_DEV is set with a real S2S secret', () => {
+    expect(() =>
+      resolveHttpConfig({
+        CONDUIT_S2S_SECRET: FAKE_S2S_SECRET,
+        AUTH_MODE: 'gateway',
+        MCP_ALLOW_INSECURE_DEV: '1',
+        MCP_HTTP_PORT: '8080',
+        MCP_HTTP_HOST: '0.0.0.0',
+      }),
+    ).toThrow(/TRACELESS_MAX_REPLICAS=1/);
+  });
+
+  it('requires replica declaration with a real S2S secret even on loopback when the insecure flag is set', () => {
+    expect(() =>
+      resolveHttpConfig({
+        CONDUIT_S2S_SECRET: FAKE_S2S_SECRET,
+        AUTH_MODE: 'gateway',
+        MCP_ALLOW_INSECURE_DEV: '1',
+        MCP_HTTP_PORT: '8080',
+        MCP_HTTP_HOST: '127.0.0.1',
+      }),
+    ).toThrow(/TRACELESS_MAX_REPLICAS=1/);
+  });
+
+  it('allows insecure flag with a real S2S secret when TRACELESS_MAX_REPLICAS=1', () => {
+    const cfg = resolveHttpConfig({
+      CONDUIT_S2S_SECRET: FAKE_S2S_SECRET,
+      AUTH_MODE: 'gateway',
+      MCP_ALLOW_INSECURE_DEV: '1',
+      MCP_HTTP_PORT: '8080',
+      MCP_HTTP_HOST: '0.0.0.0',
+      TRACELESS_MAX_REPLICAS: '1',
+    });
+    expect(cfg.host).toBe('0.0.0.0');
+    expect(cfg.s2sSecret).toBe(FAKE_S2S_SECRET);
+  });
 });
 
 describe('HTTP /health and /mcp', () => {

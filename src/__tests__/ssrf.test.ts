@@ -9,14 +9,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetch as undiciFetch } from 'undici';
 import { CredentialError } from '../types.js';
 import {
+  holdPublicApiBasePin,
   isUnsafeAddress,
   MAX_VETTED_CACHE_ENTRIES,
   pinnedLookup,
+  releasePublicApiBasePin,
   resetPublicAddressCache,
   validatePublicApiBase,
   VETTED_ADDRESS_TTL_MS,
   vettedAddressCacheSize,
 } from '../ssrf.js';
+import { vettedAddressHoldCountForTests } from '../ssrf-cache.js';
 import { createTestPinnedAgent, primeVettedAddresses } from './ssrf-test-helpers.js';
 
 afterEach(() => {
@@ -104,6 +107,38 @@ describe('SSRF protection', () => {
     });
     expect(err).toBeInstanceOf(Error);
     expect(err?.message).toMatch(/No vetted public address/);
+  });
+
+  it('holds a pin through TTL so dial succeeds after preflight even when the wall clock expires', async () => {
+    vi.useFakeTimers();
+    const lookup = vi
+      .spyOn(dnsPromises, 'lookup')
+      .mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+
+    const origin = await validatePublicApiBase('https://hold-pin.example');
+    expect(lookup).toHaveBeenCalledTimes(1);
+    const hostname = holdPublicApiBasePin(origin);
+    expect(vettedAddressHoldCountForTests(hostname)).toBe(1);
+
+    // Wall-clock TTL elapses between preflight and dial — held pin must still resolve.
+    vi.advanceTimersByTime(VETTED_ADDRESS_TTL_MS + 1);
+    const dialOk = await new Promise<{ err: Error | null; address?: string }>((resolve) => {
+      pinnedLookup(hostname, { all: false }, (error, address) => {
+        resolve({ err: error, address: typeof address === 'string' ? address : undefined });
+      });
+    });
+    expect(dialOk.err).toBeNull();
+    expect(dialOk.address).toBe('8.8.8.8');
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    releasePublicApiBasePin(hostname);
+    expect(vettedAddressHoldCountForTests(hostname)).toBe(0);
+
+    // After release, the expired entry is reclaimable and dial fails closed.
+    const dialFail = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+      pinnedLookup(hostname, { all: true }, (error) => resolve(error));
+    });
+    expect(dialFail?.message).toMatch(/No vetted public address/);
   });
 
   it('dials the pinned IP with correct SNI/Host and ignores DNS rebinding', async () => {

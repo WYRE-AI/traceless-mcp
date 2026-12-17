@@ -10,7 +10,7 @@ import {
   tracelessRequest,
 } from '../client.js';
 import { __setSignRequestForTests, SigningNotConfiguredError } from '../signing.js';
-import { resetPublicAddressCache } from '../ssrf.js';
+import { isLocalPinRefusal, resetPublicAddressCache } from '../ssrf.js';
 import { ArgumentError, TracelessApiError } from '../types.js';
 import { FAKE_API_BASE, FAKE_CREDS, FAKE_ORG_UUID, jsonResponse, mockUpstream } from './helpers.js';
 
@@ -19,6 +19,7 @@ afterEach(() => {
   resetPublicAddressCache();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.useRealTimers();
 });
 
 describe('buildUrl / path encoding', () => {
@@ -90,6 +91,33 @@ describe('tracelessRequest DNS timeout', () => {
     // Late DNS rejection must be observed (no unhandled rejection / process crash).
     rejectDns(new Error('late DNS failure'));
     await new Promise((r) => setImmediate(r));
+  });
+});
+
+describe('tracelessRequest local pin refusal', () => {
+  it('classifies dial-time pin miss as preDispatch (request not sent)', async () => {
+    __setSignRequestForTests(() => ({}));
+    const pinMiss = Object.assign(new Error('No vetted public address is available for expired.example'), {
+      code: 'ENOTFOUND',
+    });
+    expect(isLocalPinRefusal(pinMiss)).toBe(true);
+    mockUpstream([
+      () => {
+        throw pinMiss;
+      },
+    ]);
+
+    let caught: unknown;
+    try {
+      await runWithCredentials(FAKE_CREDS, () =>
+        tracelessRequest({ method: 'GET', path: `/api/v1/mfa/${FAKE_ORG_UUID}/poll/tx-pin` }),
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TracelessApiError);
+    expect((caught as TracelessApiError).preDispatch).toBe(true);
+    expect((caught as Error).message).toMatch(/pin is unavailable|not sent/i);
   });
 });
 
