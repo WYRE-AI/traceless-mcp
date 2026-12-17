@@ -12,15 +12,45 @@ import {
   releaseMfaCompleteAttempt,
 } from '../mfa-lockout.js';
 import { addRedactionSecret } from '../redaction-scope.js';
-import { ArgumentError, MfaPinRejectedError, TracelessApiError } from '../types.js';
+import { SigningNotConfiguredError } from '../signing.js';
+import { ArgumentError, CredentialError, MfaPinRejectedError, TracelessApiError } from '../types.js';
 import type { ToolArgs, ToolDef } from './types.js';
 
-/** True when the error is a confirmed wrong-PIN response (counts toward lockout). */
-function isCountablePinRejection(err: unknown): boolean {
-  if (err instanceof MfaPinRejectedError) return true;
-  // Vendor wrong-PIN responses observed as HTTP 400 with a message body.
-  if (err instanceof TracelessApiError && err.status === 400) return true;
+/** Failures known to occur before the outbound request is sent — release, do not count. */
+function isMfaPreDispatchFailure(err: unknown): boolean {
+  if (err instanceof ArgumentError) return true;
+  if (err instanceof CredentialError) return true;
+  if (err instanceof SigningNotConfiguredError) return true;
+  if (err instanceof TracelessApiError && err.preDispatch) return true;
   return false;
+}
+
+/** Vendor rejected the Traceless credentials — do not burn the PIN budget. */
+function isConfirmedCredentialFailure(err: unknown): boolean {
+  return err instanceof TracelessApiError && (err.status === 401 || err.status === 403);
+}
+
+/**
+ * Count toward MFA lockout unless the failure is pre-dispatch or a confirmed
+ * credential rejection. Post-dispatch abort/timeout/4xx/5xx/redirect all count.
+ */
+function shouldCountMfaFailure(err: unknown): boolean {
+  if (isMfaPreDispatchFailure(err)) return false;
+  if (isConfirmedCredentialFailure(err)) return false;
+  return true;
+}
+
+function settleMfaFailure(reservation: ReturnType<typeof admitMfaCompleteAttempt>, err: unknown): never {
+  try {
+    recordMfaCompleteFailure(reservation);
+  } catch (lockErr) {
+    if (lockErr instanceof ArgumentError) {
+      const status = err instanceof TracelessApiError ? err.status : undefined;
+      throw new TracelessApiError(lockErr.message, status);
+    }
+    throw lockErr;
+  }
+  throw err;
 }
 
 const MFA_TYPES = ['email', 'sms', 'ticket', 'duo_push', 'ms_push', 'okta_push'] as const;
@@ -222,34 +252,24 @@ export const CATALOG_TOOLS: readonly ToolDef[] = [
       const reservation = admitMfaCompleteAttempt(creds.orgUuid, transaction_id);
       try {
         const result = await mfaComplete(creds.orgUuid, transaction_id, { status, mfa_pin });
-        if (
-          result &&
-          typeof result === 'object' &&
-          'success' in result &&
-          (result as { success: unknown }).success === false
-        ) {
+        // Fail closed: only an explicit success===true clears the counter.
+        if (!result || typeof result !== 'object' || (result as { success?: unknown }).success !== true) {
           const message =
-            'message' in result && typeof (result as { message: unknown }).message === 'string'
+            result &&
+            typeof result === 'object' &&
+            'message' in result &&
+            typeof (result as { message: unknown }).message === 'string'
               ? (result as { message: string }).message
-              : 'MFA complete was rejected by Traceless.';
+              : 'MFA complete did not return success=true.';
           throw new MfaPinRejectedError(message);
         }
         recordMfaCompleteSuccess(reservation);
         return result;
       } catch (err) {
-        if (isCountablePinRejection(err)) {
-          try {
-            recordMfaCompleteFailure(reservation);
-          } catch (lockErr) {
-            if (lockErr instanceof ArgumentError) {
-              const status = err instanceof TracelessApiError ? err.status : undefined;
-              // Preserve vendor status when this attempt triggers lockout.
-              throw new TracelessApiError(lockErr.message, status);
-            }
-          }
-          throw err;
+        if (shouldCountMfaFailure(err)) {
+          settleMfaFailure(reservation, err);
         }
-        // 401/403, 5xx, redirects, timeouts, DNS, signing, credentials: release, do not count.
+        // Pre-dispatch (DNS/SSRF/signing/credentials/local caps) or confirmed 401/403.
         releaseMfaCompleteAttempt(reservation);
         throw err;
       }

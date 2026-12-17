@@ -42,7 +42,7 @@ Jev (TypeSafe `jev-latest`, 2026-12-16) classified every tool as `admin` (poll c
 
 HTTP startup **enforces** a declaration: set `TRACELESS_MAX_REPLICAS=1` (Dockerfile default), or set `TRACELESS_MULTI_REPLICA_ACK=1` only when Conduit (or a shared store) enforces an equivalent per-org MFA complete limit. Local insecure loopback (`MCP_ALLOW_INSECURE_DEV=1`) skips the check. This env gate cannot stop Azure from scaling out — **verify `maxReplicas: 1` in the ACA / deploy config** (that config is not in this repository).
 
-The in-memory counters **reset on process replacement** (restart, crash, or Azure revision update). A limit that survives replacement is still required before enrolment: shared store, or Conduit per-org rate limit on `traceless_mfa_complete`.
+The in-memory counters **reset on process replacement** (restart, crash, or Azure revision update). This sidecar has no shared store and cannot add restart-proof persistence without new infra. **Before enrolment**, enforce a restart-proof per-org limit on `traceless_mfa_complete` in **Conduit** (or another shared store), and keep ACA **`maxReplicas: 1`** in the deploy config outside this repository.
 
 ## Development
 

@@ -121,16 +121,26 @@ async function readBody(res: Response): Promise<string> {
  * Perform a signed Traceless API call. Signing currently throws until the
  * algorithm is established; callers surface that as a clear tool error.
  */
+function unreachableError(preDispatch: boolean): TracelessApiError {
+  return new TracelessApiError('The Traceless API request timed out or was unreachable.', undefined, {
+    preDispatch,
+  });
+}
+
 /** Race a promise against an AbortSignal so DNS validation shares the request timeout. */
-async function withAbortSignal<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+async function withAbortSignal<T>(
+  signal: AbortSignal,
+  work: Promise<T>,
+  preDispatch: boolean,
+): Promise<T> {
   if (signal.aborted) {
     // Observe work so a late DNS/validation rejection cannot become unhandled.
     work.catch(() => undefined);
-    throw new TracelessApiError('The Traceless API request timed out or was unreachable.');
+    throw unreachableError(preDispatch);
   }
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void => {
-      reject(new TracelessApiError('The Traceless API request timed out or was unreachable.'));
+      reject(unreachableError(preDispatch));
     };
     signal.addEventListener('abort', onAbort, { once: true });
     work.then(
@@ -152,14 +162,19 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
 
   // DNS validation runs before signing and must share the same timeout as fetch,
   // otherwise an MFA in-flight reservation can be held indefinitely on a hung lookup.
+  // Failures here are pre-dispatch (request not sent) so MFA lockout releases them.
   let apiBase: string;
   try {
-    apiBase = await withAbortSignal(signal, validatePublicApiBase(creds.apiBase));
+    apiBase = await withAbortSignal(signal, validatePublicApiBase(creds.apiBase), true);
   } catch (err) {
-    if (err instanceof TracelessApiError || err instanceof CredentialError || err instanceof ArgumentError) {
+    if (err instanceof TracelessApiError) {
+      if (!err.preDispatch) {
+        throw new TracelessApiError(err.message, err.status, { preDispatch: true });
+      }
       throw err;
     }
-    throw new TracelessApiError('The Traceless API request timed out or was unreachable.');
+    if (err instanceof CredentialError || err instanceof ArgumentError) throw err;
+    throw unreachableError(true);
   }
 
   const url = buildUrl(apiBase, req.path);
@@ -175,7 +190,7 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
     });
   } catch (err) {
     if (err instanceof SigningNotConfiguredError) throw err;
-    throw new TracelessApiError('Failed to sign the Traceless API request.');
+    throw new TracelessApiError('Failed to sign the Traceless API request.', undefined, { preDispatch: true });
   }
 
   const headers: Record<string, string> = {
@@ -185,6 +200,7 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
   };
   if (bodyText) headers['Content-Type'] = 'application/json';
 
+  // From here the request is considered dispatched: abort/timeout counts toward MFA lockout.
   let res: Response;
   try {
     res = await publicFetch(url, {
@@ -196,7 +212,7 @@ export async function tracelessRequest(req: TracelessRequest): Promise<unknown> 
     });
   } catch (err) {
     if (err instanceof TracelessApiError) throw err;
-    throw new TracelessApiError('The Traceless API request timed out or was unreachable.');
+    throw unreachableError(false);
   }
 
   if (res.status >= 300 && res.status < 400) {

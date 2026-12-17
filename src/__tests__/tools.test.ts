@@ -313,60 +313,101 @@ describe('tool dispatch against mocked upstream', () => {
     expect(vendorCalls).toBe(MFA_MAX_FAILED_ATTEMPTS);
   });
 
-  it('does not count 401/403/5xx toward MFA lockout and releases the attempt', async () => {
+  it('does not count confirmed 401/403 credential failures toward MFA lockout', async () => {
     __setSignRequestForTests(() => ({}));
-    const statuses = [401, 403, 500, 502];
-    let call = 0;
     mockUpstream([
-      always(() => {
-        const status = statuses[call % statuses.length]!;
-        call += 1;
-        return new Response(JSON.stringify({ message: 'upstream' }), {
-          status,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }),
+      always(
+        () =>
+          new Response(JSON.stringify({ message: 'unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
     ]);
     const toolset = buildToolset(parseToolTiers(undefined));
     for (let i = 0; i < MFA_ORG_MAX_FAILED_ATTEMPTS; i += 1) {
       const res = await runWithCredentials(FAKE_CREDS, () =>
-        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-ops', mfa_pin: '555555' }),
+        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-auth', mfa_pin: '555555' }),
       );
       expect(res.isError).toBe(true);
     }
-    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-ops')).toBeUndefined();
+    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-auth')).toBeUndefined();
     expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures ?? 0).toBe(0);
-    // Still admitable — operational errors did not lock.
-    expect(
-      (
-        await runWithCredentials(FAKE_CREDS, () =>
-          toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-ops', mfa_pin: '555555' }),
-        )
-      ).isError,
-    ).toBe(true);
   });
 
-  it('does not count redirects or fetch timeouts toward MFA lockout', async () => {
+  it('counts non-credential 4xx and post-dispatch timeouts toward MFA lockout', async () => {
     __setSignRequestForTests(() => ({}));
     let n = 0;
     mockUpstream([
       always(() => {
         n += 1;
-        if (n % 2 === 1) {
-          return new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } });
+        if (n === 1) {
+          return new Response(JSON.stringify({ message: 'not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (n === 2) {
+          return new Response(JSON.stringify({ message: 'conflict' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         return Promise.reject(new Error('socket hang up'));
       }),
     ]);
     const toolset = buildToolset(parseToolTiers(undefined));
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       const res = await runWithCredentials(FAKE_CREDS, () =>
-        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-net', mfa_pin: '666666' }),
+        toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-4xx', mfa_pin: '666666' }),
       );
       expect(res.isError).toBe(true);
     }
-    expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures ?? 0).toBe(0);
-    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-net')).toBeUndefined();
+    expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures).toBe(3);
+    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-4xx')?.failures).toBe(3);
+  });
+
+  it('counts caller abort after the request is sent as an MFA failure', async () => {
+    __setSignRequestForTests(() => ({}));
+    let fetchStarted = 0;
+    mockUpstream([
+      always(async () => {
+        fetchStarted += 1;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return new Response(JSON.stringify({ message: 'Invalid PIN' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    ]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const controller = new AbortController();
+    const pending = runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch(
+        'traceless_mfa_complete',
+        { transaction_id: 'tx-abort', mfa_pin: '777777' },
+        controller.signal,
+      ),
+    );
+    await vi.waitFor(() => expect(fetchStarted).toBe(1));
+    controller.abort();
+    const res = await pending;
+    expect(res.isError).toBe(true);
+    expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures).toBe(1);
+    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-abort')?.failures).toBe(1);
+  });
+
+  it('treats HTTP 200 without success===true as an MFA failure', async () => {
+    __setSignRequestForTests(() => ({}));
+    mockUpstream([always(() => jsonResponse({ status: 'COMPLETE' }))]);
+    const toolset = buildToolset(parseToolTiers(undefined));
+    const res = await runWithCredentials(FAKE_CREDS, () =>
+      toolset.dispatch('traceless_mfa_complete', { transaction_id: 'tx-nosuccess', mfa_pin: '888888' }),
+    );
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toMatch(/success=true/i);
+    expect(mfaOrgBudgetSnapshotForTests(FAKE_ORG_UUID)?.failures).toBe(1);
+    expect(mfaLockoutSnapshotForTests(FAKE_ORG_UUID, 'tx-nosuccess')?.failures).toBe(1);
   });
 
   it('admits at most five parallel MFA completions against one transaction', async () => {

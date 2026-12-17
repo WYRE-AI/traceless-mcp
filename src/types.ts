@@ -22,19 +22,31 @@ export class CredentialError extends Error {}
 
 /** Any non-2xx, redirect, oversized, malformed, or unreachable upstream response. */
 export class TracelessApiError extends Error {
+  /**
+   * True when the failure happened before the outbound request was sent
+   * (DNS/SSRF validation, signing, credentials). MFA lockout releases these.
+   * Post-dispatch aborts/timeouts leave this false and count as failures.
+   */
+  readonly preDispatch: boolean;
+
   constructor(
     message: string,
     readonly status?: number,
+    options?: { preDispatch?: boolean },
   ) {
     super(message);
+    this.preDispatch = options?.preDispatch === true;
   }
 }
 
 /**
- * Confirmed wrong-PIN / MFA rejection from Traceless (HTTP 200 success:false,
- * or an HTTP 400 client error on complete). Counts toward MFA lockout.
- * Other TracelessApiError values (auth, 5xx, redirect, timeout, DNS) do not.
+ * MFA complete body/status that is not an explicit vendor success.
+ * Counts toward MFA lockout (post-dispatch).
  */
 export class MfaPinRejectedError extends TracelessApiError {
   readonly pinRejection = true as const;
+
+  constructor(message: string, status?: number) {
+    super(message, status, { preDispatch: false });
+  }
 }
