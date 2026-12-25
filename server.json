@@ -1,0 +1,74 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.WYRE-AI/traceless-mcp",
+  "title": "Traceless",
+  "description": "MCP server for the Traceless API: MFA identity verification, secure Trace delivery, and passwords.",
+  "repository": {
+    "url": "https://github.com/WYRE-AI/traceless-mcp",
+    "source": "github"
+  },
+  "version": "0.0.0",
+  "websiteUrl": "https://github.com/WYRE-AI/traceless-mcp",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/wyre-ai/traceless-mcp:0.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TRACELESS_ORG_UUID",
+          "description": "Traceless organization UUID (API Endpoint UUID) from Settings > API Credentials.",
+          "isRequired": true,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "TRACELESS_SIGNING_SECRET",
+          "description": "Traceless API Signing Secret from Settings > API Credentials.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "TRACELESS_API_BASE",
+          "description": "Traceless API HTTPS origin only (no path). Required; there is no default.",
+          "isRequired": true,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "TRACELESS_TOOL_TIERS",
+          "description": "Comma-separated tool tiers: admin. Default admin. X-Conduit-Tool-Tiers can only narrow this set.",
+          "isRequired": false,
+          "default": "admin",
+          "format": "string"
+        },
+        {
+          "name": "MCP_TRANSPORT",
+          "description": "Set to 'stdio' for local CLI use; the image defaults to 'http' for gateway hosting.",
+          "isRequired": true,
+          "default": "stdio",
+          "format": "string",
+          "value": "stdio"
+        },
+        {
+          "name": "AUTH_MODE",
+          "description": "Credential source: 'env' reads TRACELESS_* credentials locally; 'gateway' expects X-Traceless-* headers from the WYRE MCP Gateway.",
+          "isRequired": true,
+          "default": "env",
+          "format": "string",
+          "value": "env"
+        },
+        {
+          "name": "LOG_LEVEL",
+          "description": "Log verbosity: debug, info, warn, error",
+          "isRequired": false,
+          "default": "info",
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}
